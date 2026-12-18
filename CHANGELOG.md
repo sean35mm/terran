@@ -2,6 +2,13 @@
 
 All notable changes are documented here. Terran follows semantic versioning.
 
+## 0.5.0 - 2026-12-18
+
+- Ask Amp CLI or OpenCode about this computer before enrollment. The installer now includes `terran-mcp` beside `terran`. Connecting it to an agent is optional.
+- Use `fleet_status` with a private roster to check selected configuration summaries. An offline machine keeps its last successful observation and the time of the latest attempt.
+- Check a reviewed Linux Go checkout locally without running tests. Legacy SSH summaries cannot establish remote task readiness.
+- Reuse one projection plan per local summary and enforce the SSH output limit when streaming from a process.
+
 ## 0.4.6 - 2026-11-17
 
 - Claude Code now imports OpenCode's global `AGENTS.md` so both use the same engineering instructions. The shared instructions no longer require the `unslop` skill, and the Naru delegation rule applies only under Naru.

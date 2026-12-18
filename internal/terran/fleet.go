@@ -93,26 +93,24 @@ var runSSH = func(ctx context.Context, target CommandCenter, args ...string) ([]
 	if out.over {
 		return nil, errSSHOutputTooLarge
 	}
-	return out.Bytes(), err
+	return out.buf.Bytes(), err
 }
 
 var errSSHOutputTooLarge = errors.New("remote output too large")
 
 // cappedBuffer keeps at most limit bytes and reports overflow instead of growing.
 type cappedBuffer struct {
-	bytes.Buffer
+	buf   bytes.Buffer // Embedding would let io.Copy bypass Write via ReadFrom.
 	limit int
 	over  bool
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if room := b.limit - b.Len(); len(p) > room {
+	if len(p) > b.limit-b.buf.Len() {
 		b.over = true
-		p = p[:room]
-		b.Buffer.Write(p)
-		return len(p), nil
+		return 0, errSSHOutputTooLarge
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 
 var gitHead = func(repo string) (string, error) {
@@ -222,7 +220,7 @@ func LocalSummary(buildVersion string) (MachineSummary, error) {
 	if err != nil {
 		return MachineSummary{}, err
 	}
-	status, err := Status("all")
+	counts, err := configurationCounts(paths, enrollment)
 	if err != nil {
 		return MachineSummary{}, err
 	}
@@ -234,30 +232,15 @@ func LocalSummary(buildVersion string) (MachineSummary, error) {
 		TerranVersion: buildVersion,
 		CatalogCommit: shortCommit(enrollment.RepositoryPath),
 		OverlayCommit: shortCommit(enrollment.OverlayPath),
-		Clean:         status.Clean,
-		Healthy:       true,
+		Clean:         counts.Clean,
+		Held:          counts.Held,
+		Drifted:       counts.Drifted,
+		Blocked:       counts.Blocked,
+		ToolsMissing:  counts.ToolsMissing,
+		Healthy:       doctor(buildVersion, &counts).Healthy,
 	}
 	summary.CatalogDirty, summary.CatalogAhead, summary.CatalogBehind = gitState(enrollment.RepositoryPath)
 	summary.OverlayDirty, summary.OverlayAhead, summary.OverlayBehind = gitState(enrollment.OverlayPath)
-	for _, check := range Doctor(buildVersion).Checks {
-		switch {
-		case check.Status != "fail":
-		case strings.HasPrefix(check.Name, "tool:"):
-			summary.ToolsMissing++
-		default:
-			summary.Healthy = false
-		}
-	}
-	for _, item := range status.Items {
-		switch item.Status {
-		case "held":
-			summary.Held++
-		case "drift":
-			summary.Drifted++
-		case "collision":
-			summary.Blocked++
-		}
-	}
 	return summary, nil
 }
 
@@ -321,11 +304,7 @@ func remoteSummary(ctx context.Context, cc CommandCenter) MachineSummary {
 		row.Error = err.Error()
 		return row
 	}
-	negative := false
-	for _, count := range []*int{remote.CatalogDirty, remote.CatalogAhead, remote.CatalogBehind, remote.OverlayDirty, remote.OverlayAhead, remote.OverlayBehind} {
-		negative = negative || (count != nil && *count < 0)
-	}
-	if negative || !summaryVersionPattern.MatchString(remote.TerranVersion) || (remote.CatalogCommit != "" && !summaryCommitPattern.MatchString(remote.CatalogCommit)) || (remote.OverlayCommit != "" && !summaryCommitPattern.MatchString(remote.OverlayCommit)) || remote.Held < 0 || remote.Drifted < 0 || remote.Blocked < 0 || remote.ToolsMissing < 0 {
+	if !validSummaryValues(remote) {
 		row.Error = "incompatible terran"
 		return row
 	}
@@ -336,6 +315,52 @@ func remoteSummary(ctx context.Context, cc CommandCenter) MachineSummary {
 	row.CatalogDirty, row.CatalogAhead, row.CatalogBehind = remote.CatalogDirty, remote.CatalogAhead, remote.CatalogBehind
 	row.OverlayDirty, row.OverlayAhead, row.OverlayBehind = remote.OverlayDirty, remote.OverlayAhead, remote.OverlayBehind
 	return row
+}
+
+func validSummaryValues(s MachineSummary) bool {
+	for _, count := range []*int{s.CatalogDirty, s.CatalogAhead, s.CatalogBehind, s.OverlayDirty, s.OverlayAhead, s.OverlayBehind} {
+		if count != nil && *count < 0 {
+			return false
+		}
+	}
+	return summaryVersionPattern.MatchString(s.TerranVersion) &&
+		(s.CatalogCommit == "" || summaryCommitPattern.MatchString(s.CatalogCommit)) &&
+		(s.OverlayCommit == "" || summaryCommitPattern.MatchString(s.OverlayCommit)) &&
+		s.Held >= 0 && s.Drifted >= 0 && s.Blocked >= 0 && s.ToolsMissing >= 0
+}
+
+// peerConfiguration reads one authorized legacy peer. Unlike the CLI table,
+// the reporter cannot treat missing values as observations or relay peer errors.
+func peerConfiguration(ctx context.Context, cc CommandCenter) (Configuration, string, string) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := runSSH(ctx, cc, "status", "--summary", "--json")
+	var exit *exec.ExitError
+	switch {
+	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		return Configuration{}, "", "timeout"
+	case errors.Is(err, errSSHOutputTooLarge) || (errors.As(err, &exit) && exit.ExitCode() != 255):
+		return Configuration{}, "", "incompatible_peer"
+	case err != nil:
+		return Configuration{}, "", CodeUnreachable
+	}
+	var s MachineSummary
+	if DecodeObject(out, &s) != nil || !validSummaryValues(s) || !s.Local || !s.Reachable ||
+		s.Name != cc.Name || s.Platform != cc.Platform || s.Error != "" ||
+		(s.Clean && (s.Drifted != 0 || s.Blocked != 0)) {
+		return Configuration{}, "", "incompatible_peer"
+	}
+	// These required fields have valid zero values. Git fields remain optional.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(out, &fields) != nil {
+		return Configuration{}, "", "incompatible_peer"
+	}
+	for _, key := range []string{"clean", "healthy", "held", "drifted", "blocked", "tools_missing"} {
+		if fields[key] == nil {
+			return Configuration{}, "", "incompatible_peer"
+		}
+	}
+	return Configuration{Clean: s.Clean, Held: s.Held, Drifted: s.Drifted, Blocked: s.Blocked, ToolsMissing: s.ToolsMissing}, s.TerranVersion, ""
 }
 
 var errorCodePattern = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)

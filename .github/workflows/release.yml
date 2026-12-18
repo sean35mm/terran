@@ -107,9 +107,9 @@ jobs:
           for os in darwin linux; do
             for arch in amd64 arm64; do
               staging=$(mktemp -d)
-              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit -X main.date=$date" -o "$staging/terran" ./cmd/terran
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit -X main.date=$date" -o "$staging/" ./cmd/terran ./cmd/terran-mcp
               cp README.md LICENSE THIRD_PARTY_NOTICES.md "$staging/"
-              tar -C "$staging" -czf "dist/terran_${version}_${os}_${arch}.tar.gz" terran README.md LICENSE THIRD_PARTY_NOTICES.md
+              tar -C "$staging" -czf "dist/terran_${version}_${os}_${arch}.tar.gz" terran terran-mcp README.md LICENSE THIRD_PARTY_NOTICES.md
               rm -rf "$staging"
             done
           done

@@ -15,9 +15,15 @@ command accepts `--json`, and every decision is a flag the agent passes after
 asking the user. If you are a human, read [For humans](#for-humans). If you are
 an agent, start with the [Agent guide](#agent-guide).
 
+The [architecture and design principles](ARCHITECTURE.md) describe where
+Terran is headed: a native Go client and an optional Laravel Go server for
+shared fleets. The [read-only MCP adapter](#read-only-mcp-adapter) runs locally
+in Amp CLI or OpenCode, even before enrollment. Terran 0.5 includes it.
+
 ## Contents
 
 - [Agent guide](#agent-guide)
+- [Read-only MCP adapter](#read-only-mcp-adapter)
 - [Request to skill to commands](#request-to-skill-to-commands)
 - [Command reference](#command-reference)
 - [Actions and statuses](#actions-and-statuses)
@@ -41,7 +47,8 @@ an agent, start with the [Agent guide](#agent-guide).
 Non-negotiable rules. They apply to every Terran task, whichever skill you are
 using.
 
-1. Always run `terran plan --json` first and show the user the plan: every
+1. For inspection alone, use `fleet_status` when available. Before any
+   projection change, run `terran plan --json` and show the user the plan: every
    action, its item, and its reason, summarized by action.
 2. Get the user's explicit approval before any change.
 3. Apply with `terran apply --expect <digest>`, where `<digest>` comes from the
@@ -74,6 +81,104 @@ Agent skills in this catalog carry the detailed workflows:
 - `terran-update`: update the binary or catalogs.
 - `terran-fleet`: update, diagnose, fix, or connect (SSH and Herdr) other Command Centers.
 - `terran-dispatch`: run, watch, message, collect, or hand off agent work on other Command Centers through Herdr.
+
+## Read-only MCP adapter
+
+[Install Terran](#install) to get both binaries. The installer neither starts
+`terran-mcp` nor registers it with any client. To opt in, add the matching
+fragment below to your local client settings, replacing `<binary>` with the
+absolute path to `terran-mcp` (expand `$HOME/.local/bin/terran-mcp` first).
+Preserve other entries. Do not edit a Terran-owned file or key directly.
+
+Amp CLI (`settings.json`):
+
+```json
+{"amp.mcpServers":{"terran":{"command":"<binary>","args":[]}}}
+```
+
+OpenCode (`opencode.json`):
+
+```json
+{"mcp":{"terran":{"type":"local","command":["<binary>"]}}}
+```
+
+Ask **“What machine is this, and is it enrolled?”** The client starts the
+adapter over stdio. Its only tool, `fleet_status`, returns report schema 1 as
+both structured content and JSON text. The host is where the adapter runs.
+An adapter inside a hosted orb sees the orb. It has no implicit route home.
+The local `terran_version` identifies the running adapter. Restart the client
+after updating binaries so it picks up the new adapter.
+
+| Arguments | Behavior |
+| --- | --- |
+| `{}` | Read visible inventory and dated history without probing devices. |
+| `{"refresh":true}` | Count holds, drift, collisions and missing catalog tools. A clean machine can have holds or missing tools. |
+| `{"device_ids":["desk"],"refresh":true}` | Check only that roster ID. Omit the list for all visible devices. `[]` selects none. |
+| `{"refresh":true,"requirements":[{"capability":"environment.os","equals":"linux"}]}` | Check the execution OS (`linux` or `darwin`) without recommending a machine. |
+
+### Opt in to fleet reads and project checks
+
+Without a roster only this host is visible, as `local` before enrollment and
+its Command Center ID afterward. The CLI's overlay inventory alone grants no
+MCP access. To opt in after enrollment, the owner can create `fleet.json`
+beside the private `config.json` (directory 0700, file 0600). Keep this file
+out of catalogs. Replace the example enrollment ID with `command_center_id`
+from that installation, and use only reviewed bindings. Both lists are optional.
+
+```json
+{
+  "schema_version": 1,
+  "local_id": "desk",
+  "enrollment_id": "<command_center_id>",
+  "devices": [
+    {"id":"mobile","legacy_name":"cc2"},
+    {"id":"spare"}
+  ],
+  "projects": [{
+    "id":"example",
+    "checkout":"<canonical absolute project root>",
+    "revision":"1234567890abcdef1234567890abcdef12345678",
+    "minimum_go":"1.24.0",
+    "permission":"needs_approval"
+  }]
+}
+```
+
+`legacy_name` authorizes a configuration summary from the matching
+[overlay inventory](#private-overlay-and-fleet-inventory) entry. Check its SSH
+alias and user before opting in. A device without a mapping stays inventory
+only. Unknown selections and invalid rosters fail before any SSH call.
+
+For **“Could this computer run the Linux tests for this commit?”**, use:
+
+```json
+{"refresh":true,"task":{"activity":"go.test.linux","project_id":"example","revision":"1234567890abcdef1234567890abcdef12345678"}}
+```
+
+The owner pins one reviewed full Git revision per project. Other revisions
+return `task_unresolved`. A commit excludes uncommitted work. The local
+preflight checks Linux, the exact clean checkout and the native Go executable
+and compiler on the adapter's path with local toolchain selection. It needs
+system Git 2.36 or newer. Ignored Go sources, cross-target overrides and
+unsupported checkout configurations can leave readiness unknown. It reads
+executable metadata without starting Go. It does not resolve dependencies,
+install tools, run tests or establish that an external runner is available.
+Only `allowed` permits a recommendation. `needs_approval` permits inspection
+only and `denied` skips the task check. None authorizes dispatch.
+
+Legacy SSH cannot verify a project or runtime. These rows stay `unknown`,
+even if their configuration is clean. Only fresh measurements count toward
+readiness. On enrolled hosts a refresh can update private `observations.json`
+in Terran's state directory. It keeps the latest attempt and last successful
+measurement separately. A timeout preserves the original observation time.
+`history_unavailable` means the reporter could not read or save this context.
+
+| Error | Next step |
+| --- | --- |
+| `invalid_request` | Check the argument names and types. Select at most 128 distinct IDs. The Linux task cannot require Darwin. |
+| `selection_unavailable`, `scope_changed` | Read inventory again without refreshing. Confirm the intended IDs before retrying. |
+| `invalid_roster`, `enrollment_mismatch` | Have the owner check roster permissions, enrollment ID and overlay mappings locally. |
+| `task_unresolved` | Confirm the project ID and exact owner-reviewed revision. |
 
 ## Request to skill to commands
 
@@ -415,7 +520,7 @@ follow it.
    ```
 
    The installer verifies the archive against `SHA256SUMS` and installs
-   `$HOME/.local/bin/terran` without `sudo`. Terran never edits `PATH`; tell the
+   `terran` and `terran-mcp` in `$HOME/.local/bin` without `sudo`. Terran never edits `PATH`; tell the
    user to add `$HOME/.local/bin` themselves if needed. If no release publishes
    the installer, build the reviewed revision instead (see [Install](#install)).
 6. Enroll: `terran enroll --repo "$HOME/src/terran" --overlay "$HOME/src/overlay" --name <name> --json`
@@ -614,13 +719,18 @@ Download `install.sh` from the exact release, read it, then run the local file.
 Do not use a curl-pipe-only install.
 
 ```sh
+curl --fail --location --proto '=https' --tlsv1.2 -o install.sh \
+  https://github.com/sean35mm/terran/releases/download/v0.5.0/install.sh
 less install.sh
-sh install.sh v0.4.0
+sh install.sh v0.5.0
 ```
 
-Use `sh install.sh v0.4.0 "$HOME/bin"` for another absolute destination. The
+Use `sh install.sh v0.5.0 "$HOME/bin"` for another absolute destination. The
 installer downloads the pinned archive and `SHA256SUMS` over HTTPS, requires one
-exact checksum entry, verifies it, and atomically installs without `sudo`.
+exact checksum entry and verifies it. It checks both destination paths before
+replacing either binary in `$HOME/.local/bin`. Each rename is atomic, but the
+pair can be interrupted. Rerun the same installer if interrupted. Installing
+does not enroll the machine, edit agent settings or start a service.
 Release checksums detect corruption or mismatch; they do not protect against a
 compromised publisher account or compromised release assets.
 
@@ -633,13 +743,13 @@ git clone https://github.com/sean35mm/terran "$HOME/src/terran"
 cd "$HOME/src/terran"   # check out the reviewed commit
 mkdir -p .local "$HOME/.local/bin"
 go test -count=1 ./...
-go build -trimpath -ldflags '-X main.version=0.4.0-dev' -o .local/terran ./cmd/terran
-install -m 0755 .local/terran "$HOME/.local/bin/terran"
+go build -trimpath -ldflags '-X main.version=0.5.0-dev' -o .local/ ./cmd/...
+install -m 0755 .local/terran .local/terran-mcp "$HOME/.local/bin/"
 ```
 
 Source builds report a development version. `terran doctor` warns when the
-binary version does not match the catalog version; `0.4.0-dev` is recognized as
-compatible with catalog `0.4.0`.
+binary version does not match the catalog version; `0.5.0-dev` is recognized as
+compatible with catalog `0.5.0`.
 
 ## Collisions and drift
 
@@ -781,8 +891,7 @@ can edit a trusted checkout or race user-owned paths. Terran prevents accidental
 overwrite and unsafe path authorization; it is not a sandbox. `plan`, `status`,
 and `doctor` print private absolute paths; redact them before sharing output.
 
-Terran runs two external programs, both with fixed arguments and never through a
-shell: `git rev-parse HEAD` (read-only, for catalog commits) and `ssh` for fleet
+Terran invokes Git for catalog state and local project checks, and SSH for fleet
 status (`BatchMode`, a validated alias, running only `.local/bin/terran status`
 on the remote). Fleet summaries return only names, counts, versions, and
 commits. `terran status NAME` returns that machine's item-level status, which
@@ -798,11 +907,12 @@ go test -count=1 ./...
 go test -count=1 -race ./...
 go vet ./...
 sh -n install.sh
-mkdir -p tmp
-GOOS=darwin GOARCH=amd64 go build -o tmp/terran-darwin-amd64 ./cmd/terran
-GOOS=darwin GOARCH=arm64 go build -o tmp/terran-darwin-arm64 ./cmd/terran
-GOOS=linux GOARCH=amd64 go build -o tmp/terran-linux-amd64 ./cmd/terran
-GOOS=linux GOARCH=arm64 go build -o tmp/terran-linux-arm64 ./cmd/terran
+sh tests/install_leaf.sh
+for os in darwin linux; do
+  for arch in amd64 arm64; do
+    CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -o "tmp/$os-$arch/" ./cmd/...
+  done
+done
 ```
 
 Tests use temporary `HOME` and XDG roots only. Release work must also validate

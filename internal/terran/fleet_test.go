@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,15 @@ func stubSSH(t *testing.T, stub func(ctx context.Context, target CommandCenter, 
 	previous := runSSH
 	runSSH = stub
 	t.Cleanup(func() { runSSH = previous })
+}
+
+func TestSSHOutputLimit(t *testing.T) {
+	// Like os/exec copying from its stdout pipe, allow io.Copy to use ReaderFrom.
+	out := &cappedBuffer{limit: 4}
+	_, err := io.Copy(out, io.LimitReader(strings.NewReader("12345"), 5))
+	if !out.over || !errors.Is(err, errSSHOutputTooLarge) {
+		t.Fatalf("stdout copy bypassed SSH output limit: %v", err)
+	}
 }
 
 func exitError(t *testing.T, code string) error {
@@ -118,6 +128,102 @@ func TestFleetStatusRemoteErrorEnvelopeAndMissingTools(t *testing.T) {
 	}
 	if cc3 := rows[2]; !cc3.Reachable || !cc3.Healthy || cc3.ToolsMissing != 2 || cc3.OverlayBehind == nil || *cc3.OverlayBehind != 1 || cc3.CatalogDirty != nil {
 		t.Fatalf("tools row %#v", cc3)
+	}
+}
+
+func TestPeerConfiguration(t *testing.T) {
+	cc := CommandCenter{Name: "cc2", Platform: "linux", SSH: "other"}
+	const valid = `{"name":"cc2","platform":"linux","local":true,"reachable":true,"terran_version":"0.4.0","clean":false,"healthy":false,"held":0,"drifted":2,"blocked":1,"tools_missing":0}`
+	reply := valid
+	var failure error
+	stubSSH(t, func(ctx context.Context, target CommandCenter, args ...string) ([]byte, error) {
+		if _, bounded := ctx.Deadline(); !bounded || target != cc || strings.Join(args, " ") != "status --summary --json" {
+			t.Fatal("expected a bounded summary query to the selected peer")
+		}
+		return []byte(reply), failure
+	})
+	counts, version, reason := peerConfiguration(t.Context(), cc)
+	if counts != (Configuration{Drifted: 2, Blocked: 1}) || version != "0.4.0" || reason != "" {
+		t.Fatalf("explicit zeros: %#v %q %q", counts, version, reason)
+	}
+	for old, replacement := range map[string]string{
+		`"held":0,`: "", `"clean":false,`: "", `"blocked":1`: `"blocked":null`,
+		`"cc2"`: `"cc3"`, `"linux"`: `"darwin"`, `"local":true`: `"local":false`,
+		`"reachable":true`: `"reachable":false`, `"0.4.0"`: `"bad/version"`,
+		`"drifted":2`: `"drifted":-1`, `"clean":false`: `"clean":true`,
+		`"held":0`: `"held":0,"held":1`, `}`: `,"extra":true}`,
+	} {
+		reply = strings.Replace(valid, old, replacement, 1)
+		counts, version, reason = peerConfiguration(t.Context(), cc)
+		if counts != (Configuration{}) || version != "" || reason != "incompatible_peer" {
+			t.Errorf("invalid %s: %#v %q %q", old, counts, version, reason)
+		}
+	}
+	reply = `{"schema_version":2,"error":{"code":"operational","message":"private detail"}}`
+	for want, err := range map[string]error{"timeout": context.DeadlineExceeded, "unreachable": exitError(t, "255"), "incompatible_peer": exitError(t, "1")} {
+		failure = err
+		counts, version, reason = peerConfiguration(t.Context(), cc)
+		if counts != (Configuration{}) || version != "" || reason != want {
+			t.Errorf("%s: %#v %q %q", want, counts, version, reason)
+		}
+	}
+}
+
+func TestConfigurationCounts(t *testing.T) {
+	home, repo := testEnvironment(t)
+	if _, _, err := Enroll(repo, "cc1", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply("agents", "test"); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := ResolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := Hold("skill/claude/example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := configurationCounts(paths, enrollment); err != nil || got != (Configuration{Clean: true, Held: 1}) {
+		t.Fatalf("held: %#v %v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".agents", "skills", "example", "edited"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "skills", "example"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err = Unhold("skill/claude/example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := configurationCounts(paths, enrollment); err != nil || got != (Configuration{Drifted: 1, Blocked: 1}) {
+		t.Fatalf("drift and collision: %#v %v", got, err)
+	}
+}
+
+func TestLocalSummaryUsesOneProjectionSnapshot(t *testing.T) {
+	_, repo := testEnvironment(t)
+	if _, _, err := Enroll(repo, "cc1", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply("all", "test"); err != nil {
+		t.Fatal(err)
+	}
+	// Change the catalog after counting. A second plan during diagnostics
+	// would see the pending update and incorrectly mark this summary unhealthy.
+	previous := gitHead
+	t.Cleanup(func() { gitHead = previous })
+	gitHead = func(repo string) (string, error) {
+		if err := os.WriteFile(filepath.Join(repo, "skills", "example", "new"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return "5aeb5d4", nil
+	}
+	summary, err := LocalSummary("test")
+	if err != nil || !summary.Clean || !summary.Healthy || Doctor("test").Healthy {
+		t.Fatalf("expected a clean snapshot but a pending update on recheck: %#v %v", summary, err)
 	}
 }
 
