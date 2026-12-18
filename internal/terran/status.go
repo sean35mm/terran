@@ -15,6 +15,10 @@ func Status(target string) (StatusResult, error) {
 	if err != nil {
 		return StatusResult{}, err
 	}
+	return statusFromPlan(plan), nil
+}
+
+func statusFromPlan(plan PlanResult) StatusResult {
 	result := StatusResult{SchemaVersion: SchemaVersion, Clean: true}
 	for _, action := range plan.Actions {
 		item := StatusItem{ID: action.ID, Kind: action.Kind, Skill: action.Skill, Target: action.Target, Name: action.Name, Source: action.Source, Destination: action.Destination, Detail: action.Reason}
@@ -39,10 +43,75 @@ func Status(target string) (StatusResult, error) {
 		}
 		result.Items = append(result.Items, item)
 	}
-	return result, nil
+	return result
+}
+
+// Clean describes projections only. Tool discovery cannot establish readiness.
+type Configuration struct {
+	Clean        bool `json:"clean"`
+	Held         int  `json:"held"`
+	Drifted      int  `json:"drifted"`
+	Blocked      int  `json:"blocked"` // collisions only
+	ToolsMissing int  `json:"tools_missing"`
+}
+
+func configurationCounts(paths Paths, enrollment Enrollment) (Configuration, error) {
+	catalogs, receipt, err := loadPlanInputs(paths, enrollment)
+	if err != nil {
+		return Configuration{}, err
+	}
+	plan, err := makePlan(paths, catalogs, receipt, enrollment.Holds, "all")
+	if err != nil {
+		return Configuration{}, err
+	}
+	status := statusFromPlan(plan)
+	counts := Configuration{Clean: status.Clean}
+	for _, check := range toolChecks(paths, catalogs) {
+		if check.Status == "fail" {
+			counts.ToolsMissing++
+		}
+	}
+	for _, item := range status.Items {
+		switch item.Status {
+		case "held":
+			counts.Held++
+		case "drift":
+			counts.Drifted++
+		case "collision":
+			counts.Blocked++
+		}
+	}
+	return counts, nil
+}
+
+func toolChecks(paths Paths, catalogs Catalogs) []Check {
+	var checks []Check
+	for _, catalog := range catalogs.list() {
+		for _, tool := range catalog.Manifest.Tools {
+			if !platformIncluded(tool.Platforms) {
+				continue
+			}
+			check := Check{Name: "tool:" + tool.Name, Status: "ok"}
+			if _, err := exec.LookPath(tool.Name); err == nil {
+				check.Message = tool.Name + " found on PATH"
+			} else if found := userToolPath(paths, tool.Name); found != "" {
+				check.Message = tool.Name + " found at " + found + " (outside this shell's PATH, as in non-interactive SSH)"
+			} else {
+				check.Status = "fail"
+				check.Message = tool.Name + " not found on PATH; follow terran-provision tools step"
+			}
+			checks = append(checks, check)
+		}
+	}
+	return checks
 }
 
 func Doctor(buildVersion string) DoctorResult {
+	return doctor(buildVersion, nil)
+}
+
+// LocalSummary already counted missing tools separately from health.
+func doctor(buildVersion string, counts *Configuration) DoctorResult {
 	result := DoctorResult{SchemaVersion: SchemaVersion, Healthy: true}
 	add := func(name, status, message string) {
 		result.Checks = append(result.Checks, Check{name, status, message})
@@ -109,18 +178,9 @@ func Doctor(buildVersion string) DoctorResult {
 		} else {
 			add("binary_version", "ok", buildVersion+" matches catalog "+loaded.Manifest.Version)
 		}
-		for _, catalog := range catalogs.list() {
-			for _, tool := range catalog.Manifest.Tools {
-				if !platformIncluded(tool.Platforms) {
-					continue
-				}
-				if _, err := exec.LookPath(tool.Name); err == nil {
-					add("tool:"+tool.Name, "ok", tool.Name+" found on PATH")
-				} else if found := userToolPath(paths, tool.Name); found != "" {
-					add("tool:"+tool.Name, "ok", tool.Name+" found at "+found+" (outside this shell's PATH, as in non-interactive SSH)")
-				} else {
-					add("tool:"+tool.Name, "fail", tool.Name+" not found on PATH; follow terran-provision tools step")
-				}
+		if counts == nil {
+			for _, check := range toolChecks(paths, catalogs) {
+				add(check.Name, check.Status, check.Message)
 			}
 		}
 	}
@@ -206,9 +266,15 @@ func Doctor(buildVersion string) DoctorResult {
 			add("config_receipt", "ok", "config receipt paths, hashes, modes, and backups are valid")
 		}
 	}
-	status, err := Status("all")
-	if err != nil {
-		add("projections", "fail", err.Error())
+	var status StatusResult
+	var planErr error
+	if counts != nil {
+		status.Clean = counts.Clean
+	} else {
+		status, planErr = Status("all")
+	}
+	if planErr != nil {
+		add("projections", "fail", planErr.Error())
 	} else if !status.Clean {
 		add("projections", "fail", "one or more projections are not clean")
 	} else {

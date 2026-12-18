@@ -64,7 +64,8 @@ archive="terran_${plain_version}_${os}_${arch}.tar.gz"
 base="https://github.com/sean35mm/terran/releases/download/${version}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/terran.XXXXXX")
 install_tmp=
-trap 'rm -rf "$tmp"; [ -z "$install_tmp" ] || rm -f "$install_tmp"' EXIT HUP INT TERM
+trap 'rm -rf "$tmp"; [ -z "$install_tmp" ] || rm -rf "$install_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 
 curl --fail --location --proto '=https' --tlsv1.2 --output "$tmp/$archive" "$base/$archive"
 curl --fail --location --proto '=https' --tlsv1.2 --output "$tmp/SHA256SUMS" "$base/SHA256SUMS"
@@ -92,7 +93,10 @@ fi
 actual=${actual%% *}
 [ "$actual" = "$expected" ] || { printf '%s\n' "checksum mismatch" >&2; exit 1; }
 
-tar -xzf "$tmp/$archive" -C "$tmp" terran
+case "$version" in
+  v0.[0-4].*) set -- terran ;;
+  *) set -- terran terran-mcp ;;
+esac
 mkdir -p "$dest"
 [ -d "$dest" ] && [ ! -L "$dest" ] || { printf '%s\n' "destination must be a real directory" >&2; exit 1; }
 case "$os" in
@@ -106,10 +110,17 @@ if [ $((0$dest_mode & 022)) -ne 0 ]; then
   printf '%s\n' "destination must not be group- or world-writable" >&2
   exit 1
 fi
-install_tmp=$(mktemp "$dest/.terran.install.XXXXXX")
-cp "$tmp/terran" "$install_tmp"
-chmod 0755 "$install_tmp"
-validate_binary_leaf "$dest/terran"
-mv -f "$install_tmp" "$dest/terran"
-install_tmp=
-printf '%s\n' "installed Terran $plain_version to $dest/terran"
+# Validate the complete set before replacing either binary. Stage on the
+# destination filesystem so each rename is atomic, even across TMPDIR mounts.
+install_tmp=$(mktemp -d "$dest/.terran.install.XXXXXX")
+tar -xzf "$tmp/$archive" -C "$install_tmp" "$@"
+for binary do
+  [ -f "$install_tmp/$binary" ] || { printf 'missing %s in archive\n' "$binary" >&2; exit 1; }
+  validate_binary_leaf "$install_tmp/$binary"
+  chmod 0755 "$install_tmp/$binary"
+  validate_binary_leaf "$dest/$binary"
+done
+for binary do
+  mv -f "$install_tmp/$binary" "$dest/$binary"
+  printf 'installed %s %s to %s/%s\n' "$binary" "$plain_version" "$dest" "$binary"
+done
