@@ -8,9 +8,8 @@ preserves its collision, drift, ownership, and receipt guarantees.
 
 - Canonical skills live under `skills/<name>/SKILL.md` and are declared in
   `terran.json`.
-- Canonical managed global instructions live under `instructions/`. They are
-  complete harness-specific user policies projected by Terran; they are not
-  repository-local guidance and are not interchangeable with this file.
+- `instructions/AGENTS.md` is the shared global policy Terran copies to Claude
+  Code, OpenCode, and Codex. Keep it separate from this repository's guidance.
 - `internal/terran` owns validation, planning, application, receipts, and
   diagnostics. `cmd/terran` owns CLI parsing and presentation.
 - Do not add arbitrary catalog destinations, commands, modes, or projection

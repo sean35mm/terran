@@ -5,15 +5,15 @@
   "instructions": [
     {
       "target": "claude-global",
-      "source": "instructions/claude/CLAUDE.md"
+      "source": "instructions/AGENTS.md"
     },
     {
       "target": "opencode-global",
-      "source": "instructions/opencode/AGENTS.md"
+      "source": "instructions/AGENTS.md"
     },
     {
       "target": "codex-global",
-      "source": "instructions/codex/AGENTS.md"
+      "source": "instructions/AGENTS.md"
     }
   ],
   "json_keys": [

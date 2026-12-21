@@ -259,7 +259,7 @@ Read-only. Exit `0` unblocked, `1` operational, `2` usage, `3` blocked.
 ```json
 {"schema_version":2,"clean":false,"digest":"96bb...9c8","actions":[
   {"id":"skill/agents/herdr","kind":"skill","action":"create","catalog":"terran-default","skill":"herdr","target":"agents","source":"<catalog>/skills/herdr","destination":"<home>/.agents/skills/herdr"},
-  {"id":"instruction/claude-global","kind":"instruction","action":"blocked_collision","catalog":"terran-default","target":"claude-global","source":"<catalog>/instructions/claude/CLAUDE.md","destination":"<home>/.claude/CLAUDE.md","reason":"instruction destination differs from source"}
+  {"id":"instruction/claude-global","kind":"instruction","action":"blocked_collision","catalog":"terran-default","target":"claude-global","source":"<catalog>/instructions/AGENTS.md","destination":"<home>/.claude/CLAUDE.md","reason":"instruction destination differs from source"}
 ]}
 ```
 
@@ -283,7 +283,7 @@ terran apply --expect 96bb...9c8 --decide instruction/claude-global=replace --js
 
 ```json
 {"schema_version":2,"clean":false,"digest":"96bb...9c8","actions":[
-  {"id":"instruction/claude-global","kind":"instruction","action":"replace","catalog":"terran-default","target":"claude-global","source":"<catalog>/instructions/claude/CLAUDE.md","destination":"<home>/.claude/CLAUDE.md","reason":"replace differing existing file; preserve original in private backup"}
+  {"id":"instruction/claude-global","kind":"instruction","action":"replace","catalog":"terran-default","target":"claude-global","source":"<catalog>/instructions/AGENTS.md","destination":"<home>/.claude/CLAUDE.md","reason":"replace differing existing file; preserve original in private backup"}
 ]}
 ```
 
@@ -555,11 +555,14 @@ owns.
 | JSON keys | JSON object | `claude-settings`: `~/.claude/settings.json`; `t3-settings`: `~/.t3/userdata/settings.json`; `opencode-settings`: `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json` (mode 0600) | Terran owns only the listed top-level keys; every other key is preserved |
 | Tool | name | none | `terran doctor` requires it on `PATH`; mise installs it |
 
-Instruction and config sources are complete files, not merged. The instruction
-files are harness-specific policies and deliberately differ from each other and
-from the repository-local [`AGENTS.md`](AGENTS.md). Copies change only through
-`terran apply`. New config and settings files are private where the target
-demands it (OpenCode and Naru configs are mode 0600).
+The default catalog uses [`instructions/AGENTS.md`](instructions/AGENTS.md) for
+Claude Code, OpenCode, and Codex. Edit that file once, then review `terran plan`
+and approve `terran apply` to update each harness's independent copy. The root
+[`AGENTS.md`](AGENTS.md) only guides work on Terran itself.
+
+Terran copies whole instruction and config files without merging them. New
+config and settings files are private where the target demands it (OpenCode
+and Naru configs are mode 0600).
 
 Skills are copies too. Terran writes each skill directory with normalized modes
 (0755 directories and executables, 0644 other files) and records its tree hash:
@@ -605,7 +608,9 @@ manifests are still read and upgraded in memory):
     {"skill": "mac-only", "source": "skills/mac-only", "targets": ["claude"], "platforms": ["darwin"]}
   ],
   "instructions": [
-    {"target": "claude-global", "source": "instructions/claude/CLAUDE.md"}
+    {"target": "claude-global", "source": "instructions/AGENTS.md"},
+    {"target": "opencode-global", "source": "instructions/AGENTS.md"},
+    {"target": "codex-global", "source": "instructions/AGENTS.md"}
   ],
   "configs": [
     {"target": "mise-config", "source": "config/mise/config.toml"}
