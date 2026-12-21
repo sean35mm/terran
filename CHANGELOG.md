@@ -2,6 +2,10 @@
 
 All notable changes are documented here. Terran follows semantic versioning.
 
+## Unreleased
+
+- Claude Code, OpenCode, and Codex now share one global policy from `instructions/AGENTS.md`. Each gets its own managed copy, so Claude Code no longer imports OpenCode's file.
+
 ## 0.5.0 - 2026-12-18
 
 - Ask Amp CLI or OpenCode about this computer before enrollment. The installer now includes `terran-mcp` beside `terran`. Connecting it to an agent is optional.
