@@ -10,10 +10,14 @@ instructions, configs, and tool list. One small, dependency-free Go CLI plans,
 applies, and audits it, with receipts, drift detection, and collision
 protection.
 
-Terran is used by AI agents on behalf of a user. It never prompts: every
-command accepts `--json`, and every decision is a flag the agent passes after
-asking the user. If you are a human, read [For humans](#for-humans). If you are
-an agent, start with the [Agent guide](#agent-guide).
+**Setting up a computer?** Start with [BOOTSTRAP.md](BOOTSTRAP.md). In a
+local agent or an Amp runner on that computer, say:
+
+> Set this computer up as cc3 using github.com/sean35mm/terran. My private catalog is github.com/OWNER/REPO.
+
+Choose your own machine name. Replace `OWNER/REPO` or omit the second sentence
+if you don't use a private catalog. The agent proposes a version and asks for
+approval. You handle sign-ins. For other tasks, see the [Agent guide](#agent-guide).
 
 The [architecture and design principles](ARCHITECTURE.md) describe where
 Terran is headed: a native Go client and an optional Laravel Go server for
@@ -57,8 +61,8 @@ using.
 4. Decide collisions only with the user's choice, per item, with
    `--decide <item id>=replace|keep`, after showing the user both the existing
    and the catalog version. Never choose for them.
-5. Never push to git. Commit in a catalog only when the user asks, and tell the
-   user to push.
+5. Only commit catalog changes when the user asks. Leave pushes to the user
+   unless they explicitly authorize a private fleet membership push during setup.
 6. Never edit a Terran-managed destination directly (skill copies, instruction
    files, managed configs, owned settings keys). Change the catalog source and
    apply.
@@ -487,58 +491,18 @@ reports the matching status.
 
 ## Bootstrapping a machine without Terran
 
-This section is self-contained: an agent that fetched only this README can
-follow it.
-
-1. Confirm the OS is Darwin or Linux and the architecture is amd64/x86_64 or
-   arm64/aarch64. Stop otherwise.
-2. Ask the user for the public catalog they trust (the upstream at
-   <https://github.com/sean35mm/terran> contains one person's opinionated
-   defaults; suggest a fork), an optional private overlay repository, an exact
-   release tag for Terran, and a Command Center name. Do not invent any of them.
-3. Get approval for each command below before running it. Install `git`, `curl`,
-   and `tar`; on macOS that means the Xcode Command Line Tools, on Arch Linux
-   `sudo pacman -S --needed base-devel git openssh tailscale`.
-4. Clone the catalogs into user-owned directories that are not group- or
-   world-writable:
-
-   ```sh
-   git clone <public catalog url> "$HOME/src/terran"
-   git clone <private overlay url> "$HOME/src/overlay"   # optional
-   ```
-
-   Check out the exact revision the user approves and read `terran.json` and
-   every `SKILL.md` it projects.
-5. Install Terran from the exact release. Download `install.sh` from the
-   release, read it, then run the local file:
-
-   ```sh
-   curl --fail --location --proto '=https' --tlsv1.2 -o install.sh \
-     https://github.com/sean35mm/terran/releases/download/vX.Y.Z/install.sh
-   less install.sh
-   sh install.sh vX.Y.Z
-   ```
-
-   The installer verifies the archive against `SHA256SUMS` and installs
-   `terran` and `terran-mcp` in `$HOME/.local/bin` without `sudo`. Terran never edits `PATH`; tell the
-   user to add `$HOME/.local/bin` themselves if needed. If no release publishes
-   the installer, build the reviewed revision instead (see [Install](#install)).
-6. Enroll: `terran enroll --repo "$HOME/src/terran" --overlay "$HOME/src/overlay" --name <name> --json`
-   (omit `--overlay` if there is none).
-7. Load the `terran-provision` skill from the catalog checkout
-   (`skills/terran-provision/SKILL.md`) and follow it. It covers the plan and
-   approval loop, tools, logins, and fleet access. Until it is projected, read
-   it from the checkout; after the first `terran apply` it is available to your
-   harness.
+Follow [BOOTSTRAP.md](BOOTSTRAP.md) before installing anything. The
+[provisioning skill](skills/terran-provision/SKILL.md) works straight from
+the repository, including when the machine already has some tools installed.
+The binary and catalog are separate: use the [verified installer](#verified-release-installer)
+for the approved release and enroll the reviewed catalog checkout.
 
 ## For humans
 
-Install your AI coding agent (Claude Code, Codex, or OpenCode), open it on the
-machine, and say: "set this machine up as a Terran Command Center." Give it your
-catalog URL and, if you keep one, your private overlay. The agent shows you a
-plan before anything changes and asks before every install, replacement, and
-login. It never pushes to git; you do. To check the whole fleet later, ask
-"what's the status of all my Command Centers?".
+If setup was interrupted, ask your agent to resume on the same machine.
+It checks what's already installed and shows you any conflicts before applying
+changes. To check the whole fleet later, ask “What's the status of all my
+Command Centers?”
 
 ## What Terran manages
 
@@ -725,12 +689,12 @@ Do not use a curl-pipe-only install.
 
 ```sh
 curl --fail --location --proto '=https' --tlsv1.2 -o install.sh \
-  https://github.com/sean35mm/terran/releases/download/v0.5.0/install.sh
+  https://github.com/sean35mm/terran/releases/download/v0.5.1/install.sh
 less install.sh
-sh install.sh v0.5.0
+sh install.sh v0.5.1
 ```
 
-Use `sh install.sh v0.5.0 "$HOME/bin"` for another absolute destination. The
+Use `sh install.sh v0.5.1 "$HOME/bin"` for another absolute destination. The
 installer downloads the pinned archive and `SHA256SUMS` over HTTPS, requires one
 exact checksum entry and verifies it. It checks both destination paths before
 replacing either binary in `$HOME/.local/bin`. Each rename is atomic, but the
@@ -748,13 +712,13 @@ git clone https://github.com/sean35mm/terran "$HOME/src/terran"
 cd "$HOME/src/terran"   # check out the reviewed commit
 mkdir -p .local "$HOME/.local/bin"
 go test -count=1 ./...
-go build -trimpath -ldflags '-X main.version=0.5.0-dev' -o .local/ ./cmd/...
+go build -trimpath -ldflags '-X main.version=0.5.1-dev' -o .local/ ./cmd/...
 install -m 0755 .local/terran .local/terran-mcp "$HOME/.local/bin/"
 ```
 
 Source builds report a development version. `terran doctor` warns when the
-binary version does not match the catalog version; `0.5.0-dev` is recognized as
-compatible with catalog `0.5.0`.
+binary version does not match the catalog version; `0.5.1-dev` is recognized as
+compatible with catalog `0.5.1`.
 
 ## Collisions and drift
 
@@ -823,6 +787,10 @@ into the catalog source (the plan then shows an `update` that only records it)
 or `terran hold <id>`. The target id is
 resolved to a fixed path every time; a catalog or receipt path is never authority
 for a destination.
+
+For a new settings file, the plan shows whether Terran also needs to create
+the directory. Only apply creates it. A missing receipt-owned key still blocks
+as drift, even if its whole directory disappeared.
 
 For shared settings files, ownership is per top-level key: Terran sets or deletes
 only keys it owns and refuses to write if the file changed since it was planned
