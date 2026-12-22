@@ -2,8 +2,10 @@
 
 All notable changes are documented here. Terran follows semantic versioning.
 
-## Unreleased
+## 0.5.1 - 2026-12-22
 
+- Use [BOOTSTRAP.md](BOOTSTRAP.md) to set up a computer or resume where you left off. Your agent can suggest the exact release from your public catalog and group setup commands for approval.
+- On a new machine, Terran now creates missing Claude, OpenCode and T3 settings directories when you approve the plan. If a directory Terran used before disappears, missing managed settings still block the update.
 - Claude Code, OpenCode, and Codex now share one global policy from `instructions/AGENTS.md`. Each gets its own managed copy, so Claude Code no longer imports OpenCode's file.
 
 ## 0.5.0 - 2026-12-18

@@ -95,18 +95,23 @@ func jsonKeysCatalog(catalogs Catalogs, target string) (LoadedManifest, bool) {
 
 // jsonSettings is a settings file as observed by the plan.
 type jsonSettings struct {
-	exists  bool
-	hash    string                     // sha256 of the whole file; "" when missing
-	values  map[string]json.RawMessage // canonical value of each top-level key
-	blocked string                     // file-level collision reason, if any
+	exists        bool
+	missingParent bool
+	hash          string                     // sha256 of the whole file; "" when missing
+	values        map[string]json.RawMessage // canonical value of each top-level key
+	blocked       string                     // file-level collision reason, if any
 }
 
 func inspectJSONSettings(paths Paths, destination string) jsonSettings {
 	if _, err := resolveDestination(paths, destination); err != nil {
 		return jsonSettings{blocked: err.Error()}
 	}
-	if _, err := os.Lstat(filepath.Dir(destination)); errors.Is(err, os.ErrNotExist) {
-		return jsonSettings{blocked: "parent directory missing"}
+	parent := filepath.Dir(destination)
+	if _, err := os.Lstat(parent); errors.Is(err, os.ErrNotExist) {
+		if err := validateProspectiveInstructionParent(parent); err != nil {
+			return jsonSettings{blocked: err.Error()}
+		}
+		return jsonSettings{missingParent: true}
 	}
 	if err := leftoverQuarantine(destination); err != nil {
 		return jsonSettings{blocked: err.Error()}
@@ -178,6 +183,9 @@ func classifyJSONKey(file jsonSettings, key string, desired json.RawMessage, pri
 		return "update", "catalog value changed"
 	}
 	if !present {
+		if file.missingParent {
+			return "create", "settings directory and file will be created"
+		}
 		if !file.exists {
 			return "create", "settings file will be created"
 		}
@@ -255,11 +263,11 @@ func mutateJSONKeys(paths Paths, catalogs Catalogs, plan PlanResult, target stri
 	if err != nil {
 		return rollback, err
 	}
-	if err := validateInstructionParent(destination); err != nil {
-		return rollback, err
-	}
 	raw := map[string]json.RawMessage{}
 	if data != nil {
+		if err := validateInstructionParent(destination); err != nil {
+			return rollback, err
+		}
 		if _, err := decodeJSONObject(data); err != nil {
 			return rollback, planChanged(destination)
 		}
@@ -316,6 +324,10 @@ func mutateJSONKeys(paths Paths, catalogs Catalogs, plan PlanResult, target stri
 			err = Coded(CodePlanChanged, "run terran plan again", fmt.Errorf("%s changed since it was planned: %w", destination, err))
 		}
 	} else {
+		// Check the nearest existing ancestor before atomicInstructionFile creates directories.
+		if err := validateProspectiveInstructionParent(filepath.Dir(destination)); err != nil {
+			return rollback, err
+		}
 		spec, _ := lookupTarget("json-keys", target)
 		mutation, err = atomicInstructionFile(destination, buf.Bytes(), spec.Mode, true)
 	}

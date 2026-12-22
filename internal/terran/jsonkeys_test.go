@@ -333,27 +333,29 @@ func TestJSONKeysAdoptedObjectValueReleases(t *testing.T) {
 	assertJSONKeyPlan(t, map[string]string{"a": "release"})
 }
 
-func TestJSONKeysCreateFileOnlyUnderExistingParent(t *testing.T) {
+func TestJSONKeysCreateMissingParentOnApply(t *testing.T) {
 	home, repo := fileEnvironment(t)
 	writeJSONKeysCatalog(t, repo, "test-catalog", nil, map[string]string{"t3-settings": `{"theme":"dark"}`})
 	if _, _, err := Enroll(repo, "test", "", false); err != nil {
 		t.Fatal(err)
 	}
-	plan := assertJSONKeyPlan(t, map[string]string{"theme": "blocked_collision"})
-	if action := actionByIDOrFail(t, plan, "json-keys/t3-settings/theme"); action.Reason != "parent directory missing" {
-		t.Fatalf("reason %q", action.Reason)
+	root := filepath.Join(home, ".t3")
+	settings := filepath.Join(root, "userdata", "settings.json")
+	plan := assertJSONKeyPlan(t, map[string]string{"theme": "create"})
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("plan must leave the missing directory alone: %v", err)
 	}
-	settings := filepath.Join(home, ".t3", "userdata", "settings.json")
-	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	assertJSONKeyPlan(t, map[string]string{"theme": "create"})
-	if _, err := Apply("t3", "test"); err != nil {
+	if _, err := ApplyWithOptions("all", "test", ApplyOptions{ExpectDigest: plan.Digest}); err != nil {
 		t.Fatal(err)
 	}
 	if data, _ := os.ReadFile(settings); string(data) != "{\n  \"theme\": \"dark\"\n}\n" || fileMode(t, settings) != 0o644 {
 		t.Fatalf("settings file %q mode %04o", data, fileMode(t, settings))
 	}
+	assertJSONKeyPlan(t, map[string]string{"theme": "noop"})
+	if err := os.Rename(root, root+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	assertJSONKeyPlan(t, map[string]string{"theme": "blocked_drift"})
 }
 
 func TestJSONKeysBlockUnsafeDestinations(t *testing.T) {

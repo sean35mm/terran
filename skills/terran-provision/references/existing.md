@@ -14,20 +14,20 @@ terran status --local --json
 - `capture` lists agent setup on this machine that no catalog owns (`unmanaged_entry`, `unowned_key`) with item ids. It never prints values.
 - `status --local` shows which catalog items are pending, drifting, held, or excluded.
 
-If `terran` itself is missing or not enrolled, switch to `fresh.md` from stage 4.
+If Terran is missing or reports `not_enrolled`, follow fresh setup from the first unfinished step. Other errors require diagnosis, not re-enrollment.
 
 ## Fill gaps in order
 
-1. Missing base tools: `darwin.md` or `omarchy.md`, with approval per command.
+1. Missing base tools: use the platform guide and group the exact commands for approval.
 2. Old binary: use `terran-update`. Do not skip versions on a machine that is part of a fleet.
-3. Not enrolled, or enrolled without the overlay: `terran enroll --repo <public> --overlay <private> --name <name>`. Re-enrolling the same catalog keeps holds and can rename the machine or add an overlay. Dropping or changing an overlay that owns applied items fails with `repository_mismatch`; do not work around it.
-4. Pending catalog changes: `terran plan --json`, show the user, approval, `terran apply --expect <digest>`.
-5. Missing tools: `mise install`, then the missing items in the overlay's `provision/checklist.md`. Skip items that already work; verify them instead (`claude mcp list`, `codex mcp list`).
-6. Fleet access: run the `terran-fleet` procedure "Connect the fleet (SSH and Herdr)" with this machine as N. It skips what already works (inventory entry, fleet key, Herdr links).
+3. If asked to add an overlay, verify the checkout and preserve the enrolled name and catalog: `terran enroll --repo <public> --overlay <private> --name <name>`. Stop on `repository_mismatch`. Never silently change an existing enrollment.
+4. For catalog updates use `terran-update` to review incoming changes first. Run `terran plan --json`. Skip apply if clean. Otherwise show the plan, get approval and run `terran apply --expect <digest>`.
+5. Missing tools: use the reviewed mise config if present, then the missing items in the overlay's `provision/checklist.md`. Skip items that already work; verify them instead (`claude mcp list`, `codex mcp list`).
+6. Only for an approved fleet join or repair, use `terran-fleet` to fill missing links. Preserve the existing inventory entry and fleet key; stop on a mismatch.
 
 ## Existing items that collide
 
-An existing skill, file, config, or settings key with the same destination as a catalog item shows up as `blocked_collision`. If the bytes are identical Terran plans `adopt` instead and changes nothing. If they differ, show the user both versions and ask; only then pass `--decide <id>=replace` (private backup, catalog version installed) or `--decide <id>=keep` (item is held on this machine).
+Follow the collision rules in `terran-provision`. Terran plans `adopt` for identical unowned content. Stop on `blocked_drift`; do not override local changes or clear holds.
 
 ## Items that should live in a catalog
 
@@ -38,4 +38,4 @@ For each `capture` item the user wants on every machine, hand off to `terran-cur
 - Delete, move, or rewrite existing files to make a plan clean.
 - Edit Terran-managed destinations directly.
 - Print or copy credentials from existing config files.
-- Push anything.
+- Push unrelated changes.
