@@ -17,6 +17,32 @@ function Invoke-Terran([int]$expected, [string[]]$arguments) {
 try {
     New-Item -Type Directory $root | Out-Null
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # Elevated runners can create files owned by Administrators. Give this
+    # test process and its children the default owner of a normal user session.
+    if ((Get-Acl $root).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid) {
+        Write-Host 'Test directory is group-owned; using the runner account for new files'
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class TestOwner {
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool SetTokenInformation(IntPtr token, int kind, ref IntPtr owner, int size);
+    public static void UseCurrentUser() {
+        using var id = WindowsIdentity.GetCurrent(TokenAccessLevels.Query | TokenAccessLevels.AdjustDefault);
+        var bytes = new byte[id.User.BinaryLength];
+        id.User.GetBinaryForm(bytes, 0);
+        var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        try {
+            var owner = pin.AddrOfPinnedObject();
+            if (!SetTokenInformation(id.Token, 4 /* TokenOwner */, ref owner, IntPtr.Size))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        } finally { pin.Free(); }
+    }
+}
+'@
+        [TestOwner]::UseCurrentUser()
+    }
     icacls $root /inheritance:r /grant:r "*${sid}:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot isolate the test directory' }
     $env:USERPROFILE = "$root\test profile"
@@ -24,6 +50,9 @@ try {
     $env:XDG_CONFIG_HOME = $env:XDG_STATE_HOME = $env:CODEX_HOME = $null
     $repo = "$root\test catalog"
     New-Item -Type Directory -Path $env:USERPROFILE,"$repo\skills\demo" | Out-Null
+    if ((Get-Acl $repo).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid) {
+        throw 'The test catalog must belong to the current user'
+    }
     Set-Content "$repo\skills\demo\SKILL.md" "---`nname: demo`ndescription: fixture`n---`nexample"
     Set-Content "$repo\doc" 'first'
     Set-Content "$repo\terran.json" @'
