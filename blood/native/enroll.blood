@@ -1,0 +1,123 @@
+namespace native
+
+@derive(std.Json)
+priv struct Enrolled { schema_version: u64 = 2, changed: bool, enrollment: Enrollment }
+
+@derive(std.Json)
+priv struct Holds { schema_version: u64 = 2, holds: Vec<str>, @std.Json(omit_empty) id: str }
+
+priv fn check_name(name: str) fails { Invalid } {
+    let invalid = Invalid { message: "display name must be 1-128 valid, non-whitespace-surrounded characters" }
+    if name.is_empty() || name.len() > 128 { fail invalid }
+    let first = true
+    let space = false
+    let control = false
+    for c in name.chars() {
+        space = std.text.is_whitespace(c)
+        if first && space { fail invalid }
+        if c < 32 || (c >= 127 && c <= 159) { control = true }
+        first = false
+    }
+    if space { fail invalid }
+    if control { fail Invalid { message: "display name must not contain control characters" } }
+}
+
+priv fn change_hold(cmd: terran.Command, paths: Roots, mut enrollment: Enrollment) -> bool
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Diagnostic, Invalid } {
+    let holding = cmd.op == "hold"
+    if enrollment.holds.contains(cmd.name) == holding { return false }
+    if !holding {
+        // Releasing a stale hold must also work with the catalog offline.
+        enrollment.holds.retain { id => id != cmd.name }
+        return true
+    }
+    let catalogs = load_catalogs(paths, enrollment)?
+    let prior = snapshot(paths, enrollment)?.receipt
+    let selected = plan(cmd, paths, catalogs, prior, enrollment.holds)?
+    let items = selected.actions
+    if items.find_index({ a => a.id == cmd.name }).is_none() {
+        fail Diagnostic { code: "unknown_item", message: "unknown item ${std.json.encode(cmd.name)}",
+            next: "run terran plan --json to list item ids" }
+    }
+    enrollment.holds.push(cmd.name.clone())
+    enrollment.holds.sort()
+    true
+}
+
+pub fn change_state(cmd: terran.Command, paths: Roots) -> Output
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, Security, Digest } fails { Diagnostic, Invalid } {
+    let result = Enrollment {}
+    if cmd.op == "enroll" {
+        // Reject bad catalogs or names before creating any private state.
+        let catalogs = load_catalogs(paths, Enrollment { repository_path: cmd.repo.clone(), overlay_path: cmd.overlay.clone() })?
+        result.repository_id = catalogs[0].id.clone()
+        result.repository_path = catalogs[0].repository.clone()
+        if catalogs.len() == 2 {
+            result.overlay_id = catalogs[1].id.clone()
+            result.overlay_path = catalogs[1].repository.clone()
+        }
+        if cmd.name.is_empty() {
+            let host = std.sys.Env.hostname() ?? "command-center"
+            result.display_name = if (try check_name(host)).is_ok() { host } else { "command-center" }
+        } else {
+            check_name(cmd.name)?
+            result.display_name = cmd.name.clone()
+        }
+    }
+
+    let state = private_dir(paths.state)?
+    defer state.close_quiet()
+    let lock = lock_state(state, paths.state)?
+    defer std.os.close_quiet(move lock)
+    let previous = config_bytes(paths, cmd.op)?
+    let old = enrollment_from(previous)?
+    if cmd.op != "enroll" {
+        if change_hold(cmd, paths, mut old)? { write_enrollment(paths, state, lock, old, previous, .None)? }
+        let id = if cmd.json { "" } else { cmd.name.clone() }
+        return Output { json: std.json.encode(Holds { holds: old.holds, id }) }
+    }
+
+    let retire: Option<std.bytes.Bytes> = .None
+    let changed = true
+    if previous.is_none() {
+        result.command_center_id = random_id()?
+    } else {
+        result.command_center_id = old.command_center_id.clone()
+        if result.repository_id == old.repository_id && result.repository_path == old.repository_path {
+            result.holds = old.holds.clone()
+            if cmd.name.is_empty() { result.display_name = old.display_name.clone() }
+            if cmd.overlay.is_empty() && !cmd.replace {
+                result.overlay_id = old.overlay_id.clone()
+                result.overlay_path = old.overlay_path.clone()
+            }
+            let overlay_changed = result.overlay_id != old.overlay_id || result.overlay_path != old.overlay_path
+            if overlay_changed && !old.overlay_id.is_empty() {
+                let receipt = snapshot(paths, old)?.receipt
+                for entry in receipt.entries.values_view() {
+                    if entry.catalog == old.overlay_id {
+                        fail Diagnostic { code: "repository_mismatch", message: "overlay ${old.overlay_id} still owns managed items",
+                            next: "remove the overlay-owned items from the ${old.overlay_id} catalog and run terran apply before changing the overlay" }
+                    }
+                }
+            }
+            changed = overlay_changed || result.display_name != old.display_name
+        } else {
+            if !cmd.replace { fail Invalid { message: "a different repository is enrolled; use --replace" } }
+            try {
+                let path = std.path.join(paths.state, "terran/receipt.json")
+                retire = read_trusted(path, "receipt", 4 << 20, true)?
+                if retire is .Some(data) {
+                    let receipt = decode_receipt(data.view_of(), old, paths)?
+                    if !receipt.entries.is_empty() {
+                        fail Diagnostic { code: "operational", message: "cannot replace enrollment while managed skills, instructions, or configs remain; decommission them or migrate ownership first" }
+                    }
+                }
+            } catch {
+                Invalid { message } => fail Diagnostic { code: "receipt_invalid", message: "read receipt before replacement: $message" },
+                _ => ?,
+            }
+        }
+    }
+    if changed { write_enrollment(paths, state, lock, result, previous, retire)? }
+    Output { json: std.json.encode(Enrolled { changed, enrollment: result }) }
+}

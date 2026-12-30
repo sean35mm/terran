@@ -1,0 +1,176 @@
+namespace terran
+
+pub fn render(op: str, data: std.json.Cursor) -> str fails { std.json.Bad } {
+    match op {
+        "plan" | "apply" | "local" => render_items(op, data)?,
+        "fleet" => render_fleet(data)?,
+        "doctor" => render_checks(data)?,
+        "enroll" => render_enrollment(data)?,
+        "capture" => {
+            let text = ""
+            let items = render_list(data, "items")?
+            while items.next_elem()? is .Some(item) {
+                let id = item.field("id")?.as_str()?
+                let kind = item.field("kind")?.as_str()?
+                text.push("$id  $kind\n")
+            }
+            text
+        },
+        "forget" => render_forget(data)?,
+        "hold" | "unhold" => {
+            let verb = if op == "hold" { "Held" } else { "Released" }
+            let id = data.field("id")?.as_str()?
+            let holds = render_list(data, "holds")?
+            let count = 0u64
+            while holds.next_elem()?.is_some() { count += 1 }
+            "$verb $id. Held items: $count.\n"
+        },
+        _ => fail std.json.Bad { at: 0, expected: "render operation", found: .Other },
+    }
+}
+
+// A nil Go slice is encoded as null, but prints just like an empty array.
+priv fn render_list(data: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad } {
+    let items = data.field(key)?
+    if items.kind()? is .Null { return std.json.Cursor.new("[]") }
+    items
+}
+
+priv fn render_or(row: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let value = row.str_or(key, "")?
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn render_column(mut text: str, value: str, width: u64) {
+    std.text.push_pad_end(mut text, value, width, std.text.Char(' '))
+    text.push(" ")
+}
+
+priv fn render_items(op: str, data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = ""
+    let items = render_list(data, if op == "local" { "items" } else { "actions" })?
+    while items.next_elem()? is .Some(item) {
+        let kind = item.field("kind")?.as_str()?
+        let target = item.field("target")?.as_str()?
+        let name = render_or(item, "skill", render_or(item, "name", target)?)?
+        if op == "local" {
+            render_column(mut text, item.field("status")?.as_str()?, 10)
+            render_column(mut text, kind, 11)
+            render_column(mut text, target, 16)
+            text.push("$name\n")
+        } else {
+            render_column(mut text, item.field("action")?.as_str()?, 18)
+            text.push("kind=")
+            render_column(mut text, kind, 11)
+            text.push("target=")
+            render_column(mut text, target, 16)
+            text.push("name=")
+            render_column(mut text, name, 24)
+            let source = item.field("source")?.as_str()?
+            let destination = item.field("destination")?.as_str()?
+            let reason = render_or(item, "reason", "-")?
+            text.push("source=$source destination=$destination reason=$reason\n")
+        }
+    }
+    if op == "plan" {
+        let digest = data.field("digest")?.as_str()?
+        text.push("digest=$digest\n")
+    }
+    text
+}
+
+priv fn render_checks(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = ""
+    let checks = render_list(data, "checks")?
+    while checks.next_elem()? is .Some(check) {
+        text.push(std.text.ascii_upper_str(check.field("status")?.as_str()?))
+        text.push(" ")
+        render_column(mut text, check.field("name")?.as_str()?, 24)
+        text.push(check.field("message")?.as_str()?)
+        text.push("\n")
+    }
+    text
+}
+
+priv fn render_enrollment(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let enrollment = data.field("enrollment")?
+    let repo = enrollment.field("repository_id")?.as_str()?
+    let path = enrollment.field("repository_path")?.as_str()?
+    if !data.field("changed")?.as_bool()? { return "Already enrolled $repo at $path.\n" }
+    let name = enrollment.field("display_name")?.as_str()?
+    let text = "Enrolled $repo at $path as $name.\n"
+    let overlay = enrollment.str_or("overlay_id", "")?
+    if !overlay.is_empty() {
+        let overlay_path = enrollment.field("overlay_path")?.as_str()?
+        text.push("Overlay $overlay at $overlay_path.\n")
+    }
+    text
+}
+
+priv fn render_forget(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let id = data.field("id")?.as_str()?
+    let dropped: Vec<str> = []
+    if data.field("receipt")?.as_bool()? { dropped.push("receipt entry") }
+    if data.field("held")?.as_bool()? { dropped.push("hold") }
+    let detail = std.text.join(dropped, " and ")
+    let text = "Forgot $id ($detail); the destination was left as is.\n"
+    let backup = data.str_or("backup", "")?
+    if !backup.is_empty() {
+        text.push("Backup kept at $backup. Inspect it: it can block adopting or replacing this item until it is moved out of Terran's state.\n")
+    }
+    text
+}
+
+priv fn render_fleet(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let rows: Vec<Vec<str>> = [["CC", "PLATFORM", "TERRAN", "CATALOG", "OVERLAY", "STATE"]]
+    let machines = render_list(data, "command_centers")?
+    while machines.next_elem()? is .Some(row) {
+        let name = row.field("name")?.as_str()?
+        if row.field("local")?.as_bool()? { name.push("*") }
+        rows.push([
+            name, row.field("platform")?.as_str()?,
+            render_or(row, "terran_version", "-")?,
+            render_or(row, "catalog_commit", "-")?,
+            render_or(row, "overlay_commit", "-")?,
+            render_machine_state(row)?,
+        ])
+    }
+    let text = ""
+    let widths = std.text.column_widths(rows)
+    for row in rows { std.text.push_row(mut text, row, widths) }
+    text
+}
+
+priv fn render_machine_state(row: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !row.field("reachable")?.as_bool()? { return render_or(row, "error", "offline")? }
+    let blocked = row.field("blocked")?.as_u64()?
+    let drifted = row.field("drifted")?.as_u64()?
+    let held = row.field("held")?.as_u64()?
+    let state = if blocked > 0 {
+        "blocked: $blocked"
+    } else if drifted > 0 {
+        "drift: $drifted"
+    } else if !row.field("clean")?.as_bool()? || !row.field("healthy")?.as_bool()? {
+        "unhealthy"
+    } else if held > 0 {
+        "clean ($held held)"
+    } else {
+        "clean"
+    }
+    let missing = row.field("tools_missing")?.as_u64()?
+    if missing > 0 { state.push(", $missing tools missing") }
+    for repo in ["catalog", "overlay"] {
+        let dirty = row.u64_or("${repo}_dirty", 0)?
+        let ahead = row.u64_or("${repo}_ahead", 0)?
+        let behind = row.u64_or("${repo}_behind", 0)?
+        let parts: Vec<str> = []
+        if dirty > 0 { parts.push("$dirty uncommitted") }
+        if ahead > 0 { parts.push("$ahead ahead") }
+        if behind > 0 { parts.push("$behind behind") }
+        if !parts.is_empty() {
+            state.push(", $repo ")
+            state.push(std.text.join(parts, ", "))
+        }
+    }
+    state
+}

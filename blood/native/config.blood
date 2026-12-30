@@ -1,0 +1,312 @@
+namespace native
+
+// As in config.go, match compacted names and the last punctuation- or
+// camel-case-delimited word separately (githubAuth is sensitive, oauth isn't).
+priv fn credential_key(key: str) -> bool {
+    let compact = ""
+    let word = 0u64
+    let separated = true
+    let lower = false
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !std.text.is_ascii_alnum(c) {
+            separated = true
+            continue
+        }
+        let upper = std.text.is_ascii_upper(c)
+        if separated || (upper && lower) { word = compact.len() }
+        compact.push_scalar(std.text.ascii_lower(c).to_u32())
+        lower = !upper
+        separated = false
+    }
+    if (compact is "key" | "credentials") || (compact[word..] is "cookie" | "auth" | "bearer" | "pat") {
+        return true
+    }
+    for suffix in ["authorization", "password", "passphrase", "credential", "secret", "token", "apikey", "accesskey", "accesskeyid"] {
+        if compact.ends_with(suffix) { return true }
+    }
+    for part in ["privatekey", "clientkey", "clientsecret", "secretaccesskey", "signingkey"] {
+        if compact.contains(part) { return true }
+    }
+    false
+}
+
+priv fn env_reference(value: str) -> bool {
+    if value.len() < 7 || !value.starts_with("{env:") || !value.ends_with("}")
+        || !std.text.is_ascii_upper(value.byte(5)) { return false }
+    for i in 6..value.len() - 1 {
+        let c = value.byte(i)
+        if !std.text.is_ascii_upper(c) && !std.text.is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+// Split on '=' as well as Unicode whitespace so command arguments such as
+// --config="..." are checked too. A standalone slash is common in prose.
+priv fn safe_paths(value: str, json: bool) -> bool {
+    let start = 0u64
+    for (i, c) in value.char_indices() {
+        if c == '=' || std.text.is_whitespace(c) {
+            if !safe_candidate(value[start..i], json) { return false }
+            start = i + std.text.scalar_len(value.byte(i))
+        }
+    }
+    safe_candidate(value[start..], json)
+}
+
+priv fn safe_candidate(raw: str, json: bool) -> bool {
+    let s = raw.trim_matches("\"'()[]{}<>,;")
+    if s.len() < 2 { return true }
+    if s.starts_with("/") || s.starts_with("\\\\") { return false }
+    if s.len() >= 3 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' && (s.byte(2) is '/' | '\\') {
+        return false
+    }
+    !(json && s.len() >= 5 && s.byte(4) == ':' && std.text.eq_ignore_ascii_case(s[0..4], "file"))
+}
+
+priv fn local_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    (a is 10 | 127) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+        || (a == 169 && b == 254) || (a == 0 && b == 0 && c == 0 && d == 0)
+}
+
+priv fn local_host(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") { return true }
+    let address = std.sys.IpAddr.parse(host.trim_matches("[]")) ?? return false
+    match address {
+        .V4(ip) => {
+            let bytes = ip.octets()
+            local_ipv4(bytes[0], bytes[1], bytes[2], bytes[3])
+        },
+        .V6(ip) => {
+            let bytes = ip.octets()
+            // IPv4-mapped IPv6 addresses use the IPv4 rules.
+            if ip.hi == 0 && ip.lo >> 32 == 0xffff {
+                return local_ipv4(bytes[12], bytes[13], bytes[14], bytes[15])
+            }
+            (ip.hi == 0 && ip.lo <= 1) || (bytes[0] & 0xfe) == 0xfc
+                || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80)
+        },
+    }
+}
+
+priv fn safe_http_url(value: str) -> bool {
+    let url = std.url.parse_view(value) ?? return false
+    if !url.userinfo.is_empty() || value.matches_at(url.scheme.len() + 3, "@")
+        || url.host.is_empty() || url.host.contains("%") { return false }
+    // parse_view leaves path and fragment escapes unchecked.
+    for i in 0..value.len() {
+        if value.byte(i) == '%' && (i + 2 >= value.len() || !std.text.is_ascii_hexdigit(value.byte(i + 1))
+            || !std.text.is_ascii_hexdigit(value.byte(i + 2))) { return false }
+    }
+    let end = url.host.rskip_bytes(url.host.len()) { c => c == '.' }
+    if end == 0 || local_host(std.text.ascii_lower_str(url.host[0..end].clone())) { return false }
+    if url.query is .Some(query) {
+        let at = 0u64
+        while at < query.len() {
+            let param = std.url.next_param(query, mut at) catch {
+                NotFound {} => break,
+                std.Malformed { .. } => return false,
+            }
+            if credential_key(param.key) { return false }
+        }
+    }
+    true
+}
+
+// Match embeddedHTTPURLPattern's start and end delimiters, not arbitrary
+// occurrences of "http" mid-word. Keep the original case for query keys.
+priv fn safe_urls(value: str) -> bool {
+    let at = 0u64
+    loop {
+        let start = value.find_fold_from("http", at) ?? return true
+        at = start + 4
+        if start > 0 {
+            let c = value.byte(start - 1)
+            if !std.text.is_ascii_space(c) && !(c is '=' | '(' | ':' | '\'' | '"' | '[' | '<' | '{' | '}' | ',') { continue }
+        }
+        if at < value.len() && (value.byte(at) is 's' | 'S') { at += 1 }
+        if !value.matches_at(at, "://") { continue }
+        at = value.find_byte_from(at + 3) { c => std.text.is_ascii_space(c) || (c is '"' | '\'' | '<' | '>' | '`') } ?? value.len()
+        let end = value.rskip_bytes(at) { c => c is '.' | ',' | ';' | ')' | '}' }
+        if !safe_http_url(value[start..end]) { return false }
+    }
+}
+
+priv fn validate_value(node: std.json.DocNode, settings: str) fails { Invalid } {
+    if node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = field.key_str()
+            if !settings.is_empty() && !valid_id("json-keys/$settings/$key") {
+                fail Invalid { message: "invalid settings item id" }
+            }
+            if credential_key(key) {
+                if !env_reference(field.value.as_str() ?? "") {
+                    fail Invalid { message: "credential-bearing value must use an explicit {env:VAR} reference" }
+                }
+            } else {
+                validate_value(field.value, "")?
+            }
+        }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { validate_value(item, "")? }
+    } else if node.as_str() is .Some(value) {
+        if !safe_paths(value, true) || !safe_urls(value) {
+            fail Invalid { message: "unsafe path or URL in config" }
+        }
+    }
+}
+
+priv fn ssh_alias(value: str) -> bool {
+    terran.valid_catalog_name(std.text.ascii_lower_str(value), true)
+}
+
+priv fn ssh_directive(line: str, mut in_host: bool) -> bool {
+    if line.starts_with("=") || line.count("=") > 1 { return false }
+    let words = line.replace("=", " ").split_whitespace()
+    if words.len() < 2 { return false }
+    let key = std.text.ascii_lower_str(words[0])
+    if key == "host" {
+        for i in 1..words.len() { if !ssh_alias(words[i]) { return false } }
+        in_host = true
+        return true
+    }
+    if !in_host || words.len() != 2 { return false }
+    let value = words[1]
+    match key {
+        "hostname" | "user" => {
+            if value.len() > 253 || (value.byte(0) is '.' | '-') { return false }
+            for i in 0..value.len() {
+                let c = value.byte(i)
+                if !std.text.is_ascii_alnum(c) && !(c is '.' | '_' | '-') { return false }
+            }
+            true
+        },
+        "port" => value.len() <= 5 && value.byte(0) != '0' && value.skip_bytes(0, std.text.is_ascii_digit) == value.len(),
+        "identityfile" => ssh_alias(value.strip_prefix("~/.ssh/") ?? return false),
+        "identitiesonly" => value is "yes" | "no",
+        _ => false,
+    }
+}
+
+priv fn key_options(options: str) -> bool {
+    let quoted = false
+    let limited = false
+    let start = 0u64
+    for i in 0..options.len() + 1 {
+        if i < options.len() {
+            if options.byte(i) == '"' { quoted = !quoted }
+            if quoted || options.byte(i) != ',' { continue }
+        }
+        let option = options[start..i]
+        start = i + 1
+        if option is "restrict" | "no-agent-forwarding" | "no-port-forwarding" | "no-pty" | "no-user-rc" | "no-x11-forwarding" { continue }
+        if !option.starts_with("from=\"") || !option.ends_with("\"") || option.len() < 8 { return false }
+        for j in 6..option.len() - 1 {
+            let c = option.byte(j)
+            if !std.text.is_ascii_hexdigit(c) && !(c is '.' | ':' | '/' | ',') { return false }
+        }
+        limited = true
+    }
+    limited
+}
+
+priv fn authorized_key(line: str) -> bool {
+    let fields = line.split_whitespace()
+    if fields.len() < 3 || !(fields[1] is "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256"
+        | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" | "sk-ssh-ed25519@openssh.com"
+        | "sk-ecdsa-sha2-nistp256@openssh.com") { return false }
+    let data = fields[2]
+    if !data.starts_with("AAAA") { return false }
+    let end = data.skip_bytes(4) { c => std.text.is_ascii_alnum(c) || (c is '+' | '/') }
+    end > 4 && (data[end..] is "" | "=" | "==" | "===") && key_options(std.text.ascii_lower_str(fields[0]))
+}
+
+priv fn validate_text(target: str, text: str) fails { Invalid } {
+    if std.bytes.find_byte_opt(text, 0).is_some() { fail Invalid { message: "config must not contain NUL bytes" } }
+    if target.starts_with("ssh-") && text.contains("PRIVATE KEY") {
+        fail Invalid { message: "ssh files must not contain private keys" }
+    }
+    let in_host = false
+    let number = 0u64
+    for line in text.lines_views() {
+        number += 1
+        if !safe_paths(line, false) { fail Invalid { message: "absolute machine path is not allowed on line $number" } }
+        let equals = line.find("=") ?? line.len()
+        if equals < line.len() && credential_key(line[0..equals]) {
+            fail Invalid { message: "credential-like key is not allowed on line $number" }
+        }
+        let trimmed = line.trim_view()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if target == "ssh-config" && !ssh_directive(trimmed, mut in_host) {
+            fail Invalid { message: "invalid ssh directive on line $number" }
+        }
+        if target == "ssh-authorized-keys" && !authorized_key(trimmed) {
+            fail Invalid { message: "invalid or unrestricted public key on line $number" }
+        }
+    }
+}
+
+// Never include source keys, values, URL components, or SSH options in an
+// error. The caller can identify the offending source by target.
+pub fn validate_config(target: str, data: [u8]) fails { Invalid } {
+    if data.len > 1 << 20 { fail Invalid { message: "config exceeds 1048576 bytes" } }
+    match target {
+        "opencode-config" | "naru-runtime" | "claude-settings" | "t3-settings" | "opencode-settings" => {
+            let invalid = Invalid { message: "config must be a strict JSON object without duplicate keys" }
+            if !unique_json(data) { fail invalid }
+            let doc = std.json.Doc.parse_bytes(data) ?? fail invalid
+            if !doc.root().is_object() { fail invalid }
+            validate_value(doc.root(), if target.ends_with("-settings") { target } else { "" })?
+        },
+        "mise-config" | "mise-lock" | "ssh-config" | "ssh-authorized-keys" => {
+            let text = std.bytes.to_str(data) ?? fail Invalid { message: "config must be valid UTF-8" }
+            validate_text(target, text)?
+        },
+        _ => fail Invalid { message: "unsupported config target" },
+    }
+}
+
+test "config checks decoded JSON keys, env references and item ids" {
+    for target in ["opencode-config", "naru-runtime", "claude-settings", "t3-settings", "opencode-settings"] {
+        validate_config(target, r#"{"oauth":{},"nested":[{"a/b":true,"githubAuth":"{env:AUTH_2}"}]}"#)?
+        for bad in ["[]", "{} {}", r#"{"a":[{"b":0,"\u0062":1}]}"#, r#"{"session_cookie":null}"#,
+            r#"{"headers":[{"Authorization":{}}]}"#, r#"{"clientSecretValue":"{env:lower}"}"#] {
+            assert (try validate_config(target, bad)) is .Err(_)
+        }
+    }
+    validate_config("opencode-config", r#"{"a/b":true}"#)?
+    assert (try validate_config("t3-settings", r#"{"a/b":true}"#)) is .Err(_)
+    assert (try validate_config("unknown", "{}")) is .Err(_)
+}
+
+test "config rejects unsafe paths and embedded URLs without echoing them" {
+    validate_config("opencode-settings", r#"{"args":["tool --url=https://example.com/mcp?oauth=1","Push / PR"]}"#)?
+    for host in ["example.local", "LOCALHOST.", "127.0.0.1.", "[::1]", "[::ffff:192.168.1.1]", "[fe80::2]",
+        "@example.com", "example.com/%xx", "example.com/?a=1&github%41uth=2"] {
+        let data = std.json.encode("tool --url=https://$host")
+        let result = try validate_config("opencode-config", "{\"url\":$data}")
+        assert result is .Err(_)
+        if result is .Err(err) { assert !err.message.contains(host) }
+    }
+    for path in ["--file=/absolute", "tool FILE:///example", "C:\\private", "\\\\server"] {
+        let data = std.json.encode(path)
+        assert (try validate_config("naru-runtime", "{\"args\":[$data]}")) is .Err(_)
+    }
+}
+
+test "config screens mise text and allows only restricted SSH fragments" {
+    validate_config("mise-config", "[tools]\nnode = \"lts\"\n")?
+    assert (try validate_config("mise-lock", "\"client_secret\" = 1")) is .Err(_)
+    validate_config("ssh-config", "Host alpha Beta\n  User _test\n  IdentityFile ~/.ssh/fleet\n  Port=22\n")?
+    for bad in ["User test", "Host *", "Host=a=b", "Host a\nProxyCommand run", "Host a\nIdentityFile ~/.ssh/sub/name"] {
+        assert (try validate_config("ssh-config", bad)) is .Err(_)
+    }
+    let public = "ssh-ed25519 AAAAB+/= test"
+    let limited = "from=\"192.0.2.0/24,2001:db8::/32\""
+    validate_config("ssh-authorized-keys", "# fleet\n$limited,restrict $public\n")?
+    for bad in [public, "restrict $public", "from=\"*\" $public", "command=\"x\",$limited $public"] {
+        assert (try validate_config("ssh-authorized-keys", bad)) is .Err(_)
+    }
+}

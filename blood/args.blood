@@ -1,0 +1,235 @@
+namespace terran
+
+@derive(std.Json)
+pub struct Command {
+    pub op: str = "bare"
+    pub json: bool = false
+    pub target: str = "all"
+    pub name: str = ""
+    pub repo: str = ""
+    pub overlay: str = ""
+    pub replace: bool = false
+    pub expect: str = ""
+    pub decisions: Map<str, str> = Map.new<str, str>()
+    pub message: str = ""
+}
+
+priv fn known_command(op: str) -> bool {
+    op is "enroll" | "plan" | "apply" | "status" | "capture" | "hold" | "unhold" | "forget" | "doctor" | "version"
+}
+
+priv fn accepts_flag(op: str, flag: str) -> bool {
+    match flag {
+        "json" => true,
+        "target" => op is "plan" | "apply" | "status" | "capture",
+        "repo" | "name" | "overlay" | "replace" => op == "enroll",
+        "local" | "summary" => op == "status",
+        "decide" | "expect" => op == "apply",
+        _ => false,
+    }
+}
+
+priv fn usage_error(json: bool, move message: str) -> Command {
+    Command { op: "usage", json, message }
+}
+
+// A flag parser error also prints the command's help on stderr. An empty
+// message means help alone, with no diagnostic or JSON envelope.
+priv fn flag_error(op: str, json: bool, move message: str) -> Command {
+    Command { op: "usage", name: op.clone(), json, message }
+}
+
+// Match the flag diagnostics' quoted control characters. The default Blood
+// formatter uses hex for bell, backspace, vertical tab and form feed.
+priv fn quote_flag_value(value: str) -> str {
+    let out = "\""
+    for c in value.chars() {
+        match c {
+            7 => out.push("\\a"),
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            11 => out.push("\\v"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ if c < 32 || c == 127 => out.push("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}"),
+            _ if c >= 128 && (c <= 160 || c == 173 || std.text.is_whitespace(c)) => {
+                out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+            },
+            _ => out.push_scalar(c),
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn add_decision(mut decisions: Map<str, str>, value: str) -> Option<str> {
+    let parts = value.split_once("=") ?? return .Some("want ITEM_ID=replace|keep")
+    if parts.before.is_empty() || !(parts.after is "replace" | "keep") {
+        return .Some("want ITEM_ID=replace|keep")
+    }
+    if decisions.contains(parts.before) {
+        return .Some("duplicate decision for ${parts.before}")
+    }
+    decisions.insert(parts.before.clone(), parts.after.clone())
+    .None
+}
+
+priv fn route_status(move cmd: Command, local: bool, summary: bool) -> Command {
+    if local && (summary || !cmd.name.is_empty()) {
+        return usage_error(cmd.json, "--local cannot be combined with --summary or a command center name")
+    }
+    if summary && !cmd.name.is_empty() {
+        return usage_error(cmd.json, "--summary cannot be combined with a command center name")
+    }
+    if !local && cmd.target != "all" {
+        return usage_error(cmd.json, "--target requires --local")
+    }
+    cmd.op = if local { "local" }
+        else if summary { "summary" }
+        else if !cmd.name.is_empty() { "remote" }
+        else { "fleet" }
+    cmd
+}
+
+/// Parse arguments after the executable name, without inspecting machine state.
+pub fn parse(args: Vec<str>) -> Command {
+    if args.is_empty() { return Command {} }
+    let op = args[0]
+    if args.len() == 1 && (op is "--help" | "-h" | "help") {
+        return Command { op: "help" }
+    }
+    // Syntax errors use the literal --json anywhere after the command, even
+    // past the error. Validation after parsing uses the final boolean value.
+    let requested = std.slice.any(args.view_of()[1..args.len()]) { arg => arg == "--json" }
+    if op == "--version" {
+        if args.len() != 1 { return usage_error(requested, "--version takes no arguments") }
+        return Command { op: "version" }
+    }
+    if op == "help" {
+        if args.len() == 2 && known_command(args[1]) {
+            return Command { op: "help", name: args[1].clone() }
+        }
+        return usage_error(requested, "unknown help topic")
+    }
+    if !known_command(op) { return usage_error(requested, "unknown command $op") }
+    if args.len() == 2 && (args[1] is "--help" | "-h") {
+        return Command { op: "help", name: op.clone() }
+    }
+
+    let cmd = Command { op: op.clone() }
+    let local = false
+    let summary = false
+    let item = op is "hold" | "unhold" | "forget"
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        // Status and item commands restart flag parsing after one positional,
+        // including when that positional follows a -- terminator.
+        if arg == "--" || arg == "-" || !arg.starts_with("-") {
+            if arg == "--" {
+                if i == args.len() { break }
+                i += 1
+            }
+            if !item && op != "status" { return usage_error(requested, "invalid arguments") }
+            if !cmd.name.is_empty() {
+                if item { return usage_error(cmd.json, "expected exactly one item id") }
+                return usage_error(cmd.json, "expected at most one command center name")
+            }
+            cmd.name = args[i - 1].clone()
+            continue
+        }
+
+        let prefix: u64 = if arg.starts_with("--") { 2 } else { 1 }
+        let eq = arg.find("=") ?? arg.len()
+        let flag = arg[prefix..eq]
+        if flag.is_empty() || flag.starts_with("-") {
+            return flag_error(op, requested, "bad flag syntax: $arg")
+        }
+        if flag is "h" | "help" { return flag_error(op, false, "") }
+        if !accepts_flag(op, flag) {
+            return flag_error(op, requested, "flag provided but not defined: -$flag")
+        }
+        if flag is "json" | "local" | "summary" | "replace" {
+            let value = if eq == arg.len() { "true" } else { arg[eq + 1..arg.len()].clone() }
+            let enabled = match value {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+                _ => {
+                    let quoted = quote_flag_value(value)
+                    return flag_error(op, requested, "invalid boolean value $quoted for -$flag: parse error")
+                },
+            }
+            match flag {
+                "replace" => cmd.replace = enabled,
+                "local" => local = enabled,
+                "summary" => summary = enabled,
+                _ => cmd.json = enabled,
+            }
+            continue
+        }
+
+        let value = if eq < arg.len() {
+            arg[eq + 1..arg.len()].clone()
+        } else {
+            if i == args.len() { return flag_error(op, requested, "flag needs an argument: -$flag") }
+            i += 1
+            args[i - 1].clone()
+        }
+        match flag {
+            "repo" => cmd.repo = value,
+            "overlay" => cmd.overlay = value,
+            "name" => cmd.name = value,
+            "target" => cmd.target = value,
+            "decide" => {
+                if add_decision(mut cmd.decisions, value) is .Some(reason) {
+                    let quoted = quote_flag_value(value)
+                    return flag_error(op, requested, "invalid value $quoted for flag -decide: $reason")
+                }
+            },
+            _ => cmd.expect = value,
+        }
+    }
+    if op == "enroll" && cmd.repo.is_empty() { return usage_error(requested, "invalid arguments") }
+    if item && cmd.name.is_empty() { return usage_error(cmd.json, "expected exactly one item id") }
+    if !(cmd.target is "all" | "agents" | "claude" | "opencode" | "codex" | "mise" | "ssh" | "t3") {
+        return usage_error(cmd.json, "target must be all, agents, claude, opencode, codex, mise, ssh, or t3")
+    }
+    if op == "status" { return route_status(move cmd, local, summary) }
+    cmd
+}
+
+test "apply keeps the digest and rejects duplicate or malformed decisions" {
+    let cmd = parse(["apply", "-decide=a=keep", "--expect", "0000", "--decide", "b=replace"])
+    assert cmd.op == "apply" && cmd.expect == "0000"
+    assert cmd.decisions.get("a")? == "keep" && cmd.decisions.get("b")? == "replace"
+    let duplicate = parse(["apply", "--decide=a=keep", "-decide", "a=replace", "--json"])
+    assert duplicate.op == "usage" && duplicate.json && duplicate.message.contains("duplicate decision for a")
+    assert parse(["apply", "--decide", "=keep"]).op == "usage"
+    assert parse(["apply", "--decide", "a=b=replace"]).op == "usage"
+    assert parse(["plan", "--expect", "0000"]).op == "usage"
+}
+
+test "status selects one mode and only local status accepts target filters" {
+    assert parse(["status", "--local=0"]).op == "fleet"
+    assert parse(["status", "-summary=T"]).op == "summary"
+    let remote = parse(["status", "cc2", "-json=True"])
+    assert remote.op == "remote" && remote.name == "cc2" && remote.json
+    let local = parse(["status", "-local", "--target=ssh"])
+    assert local.op == "local" && local.target == "ssh"
+    assert parse(["status", "--target", "ssh"]).message == "--target requires --local"
+    assert parse(["status", "--summary", "--local"]).op == "usage"
+    assert parse(["status", "cc2", "--summary"]).op == "usage"
+}
+
+test "flag syntax errors and validation errors select JSON differently" {
+    assert parse(["plan", "--unknown", "--json"]).json
+    assert !parse(["plan", "--unknown", "-json"]).json
+    assert parse(["plan", "--target=bad", "-json"]).json
+    assert !parse(["plan", "--target=bad", "--json", "--json=false"]).json
+    let extra = parse(["apply", "--help", "--json"])
+    assert extra.op == "usage" && extra.name == "apply" && extra.message.is_empty() && !extra.json
+}

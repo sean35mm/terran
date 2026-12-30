@@ -31,7 +31,7 @@
 
     <section class="hero" aria-labelledby="hero-title">
       <h1 id="hero-title">Your agent sets up your machines. You approve every change.</h1>
-      <p class="lede">Terran is a dependency-free Go CLI that AI agents use to place curated skills, instructions, configs, and tool lists at fixed harness destinations. It plans before changing anything, blocks unsafe collisions and drift, and records what it owns. It never prompts: your agent asks you, then passes your decision.</p>
+      <p class="lede">Terran is a native CLI that AI agents use to place curated skills, instructions, configs, and tool lists at fixed harness destinations. It plans before changing anything, blocks unsafe collisions and drift, and records what it owns. It never prompts: your agent asks you, then passes your decision.</p>
       <figure class="command-center">
         <img src="https://static.wikia.nocookie.net/starcraft/images/d/dc/CommandCenter_SCR_Game1.png/revision/latest?cb=20220108145341" alt="StarCraft: Remastered Terran Command Center" width="511" height="402" loading="eager" decoding="async" referrerpolicy="no-referrer">
         <figcaption><a href="https://static.wikia.nocookie.net/starcraft/images/d/dc/CommandCenter_SCR_Game1.png/revision/latest?cb=20220108145341" rel="noreferrer">StarCraft: Remastered Command Center image</a>. Image and StarCraft are © Blizzard Entertainment. Terran is unaffiliated.</figcaption>
@@ -43,7 +43,7 @@
       <p>Open a coding agent on the computer you want to set up, or select its runner in Amp. Choose a machine name and a catalog you trust:</p>
       <pre aria-label="Prompt for your agent"><code>Set this computer up as cc3 using github.com/sean35mm/terran.</code></pre>
       <p>If you have a private catalog, include its repository too. Your agent follows the <a href="https://github.com/sean35mm/terran/blob/main/BOOTSTRAP.md">setup guide</a>, checks what's already installed and shows you a plan for approval. You handle sign-ins. If setup stops, ask the agent to resume.</p>
-      <p>Terran itself is installed from an exact release after inspecting <code>install.sh</code>, or built from a reviewed commit with Go 1.24 or newer. Release checksums detect corruption or mismatch, but do not replace source and publisher review.</p>
+      <p>On macOS and Linux, inspect <code>install.sh</code> before installing the published v0.5.1 release. To try the native Blood CLI and MCP server, follow the <a href="https://github.com/sean35mm/terran/blob/main/README.md#source-build">source build</a> or the <a href="https://github.com/sean35mm/terran/blob/main/README.md#windows-x64-preview">Windows x64 preview</a>. Windows runs directly in PowerShell without WSL.</p>
     </section>
 
     <section id="workflow" aria-labelledby="workflow-title">
@@ -54,7 +54,7 @@
         <li><strong>Apply.</strong> After your approval, Terran holds its lock, checks the digest, revalidates, then performs eligible work.</li>
         <li><strong>Verify.</strong> Terran writes a private receipt; <code>status</code> and <code>doctor</code> report managed state, wider installation health, and every machine in your fleet.</li>
       </ol>
-      <p>A catalog can manage skills (managed copies), complete instruction files, config files, named agent, command, and hook files, owned keys in shared settings files, and a list of required tools. Items can be tagged for macOS or Linux only. Copied files change only through <code>terran apply</code>.</p>
+      <p>A catalog can manage skills (managed copies), complete instruction files, config files, named agent, command, and hook files, owned keys in shared settings files, and a list of required tools. The Blood build can limit items to macOS, Linux or Windows. Copied files change only through <code>terran apply</code>.</p>
     </section>
 
     <section id="collisions" aria-labelledby="collisions-title">

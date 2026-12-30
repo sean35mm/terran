@@ -1,0 +1,88 @@
+namespace native
+
+// Windows synthesizes Unix mode bits. Inspect the owner and DACL of the
+// pinned object instead. ReOpenFile adds READ_CONTROL to directory handles
+// without looking up a potentially different object by name.
+pub shareable extern service Security {
+    fn reopen(handle: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn user(token: u64, kind: u32, @ptr mut data: [u8], len: u32, mut used: u32) -> i32 = "GetTokenInformation";
+    fn descriptor(handle: u64, info: u32, @ptr mut data: [u8], len: u32, mut used: u32) -> i32 = "GetKernelObjectSecurity";
+    fn equal(@ptr sid: [u8], user: u64) -> i32 = "EqualSid";
+    fn known(@ptr sid: [u8], kind: u32) -> i32 = "IsWellKnownSid";
+}
+
+// GetKernelObjectSecurity returns a self-relative SECURITY_DESCRIPTOR. Only
+// accept ordinary allow/deny entries. Never infer safety from a deny entry.
+priv fn permits(data: [u8], user: u64, private: bool) -> bool needs { Security } {
+    if data.len() < 20 || data[0] != 1 || data[2] & 4 == 0 { return false }
+    let owner = std.bytes.load_u32_le(data, 4).to_u64()
+    let acl = std.bytes.load_u32_le(data, 16).to_u64()
+    if owner < 20 || owner + 8 > data.len() || acl < 20 || acl + 8 > data.len() { return false }
+    if Security.equal(data[owner..], user) == 0 { return false }
+    let end = acl + std.bytes.load_u16_le(data, acl + 2).to_u64()
+    if end > data.len() { return false }
+    let at = acl + 8
+    for _ in 0..std.bytes.load_u16_le(data, acl + 4).to_u64() {
+        if at + 16 > end || data[at] > 1 { return false }
+        let next = at + std.bytes.load_u16_le(data, at + 2).to_u64()
+        if next < at + 16 || next > end { return false }
+        if data[at] == 0 {
+            let sid = data[at + 8..next]
+            let mask = std.bytes.load_u32_le(data, at + 4)
+            // Only the user, LocalSystem and BUILTIN\Administrators may
+            // access private data or change any other trusted object.
+            if Security.equal(sid, user) == 0 && Security.known(sid, 22) == 0 && Security.known(sid, 26) == 0
+                && (private || mask & 0x500d0156 != 0) { return false }
+        }
+        at = next
+    }
+    true
+}
+
+priv fn check_handle(handle: u64, private: bool) -> bool needs { Security } {
+    let token = 0u64
+    if Security.token(std.u64.MAX, 8, mut token) == 0 { return false }
+    defer { let _ = Security.close(token) }
+    let identity = std.bytes.Bytes.zeroed(128)
+    let size = 0u32
+    if Security.user(token, 1, mut identity.slice_mut(0, 128), 128, mut size) == 0 { return false }
+    let data = std.bytes.Bytes.zeroed(1024)
+    if Security.descriptor(handle, 5, mut data.slice_mut(0, 1024), 1024, mut size) == 0 {
+        let read = Security.reopen(handle, 0x20000, 7, 0x02200000)
+        if read == std.u64.MAX { return false }
+        defer { let _ = Security.close(read) }
+        data = std.bytes.Bytes.zeroed(66048)
+        if Security.descriptor(read, 5, mut data.slice_mut(0, 66048), 66048, mut size) == 0 { return false }
+    }
+    // TOKEN_USER.Sid points into identity. Keep its storage alive until
+    // the final EqualSid call, without dereferencing native pointers.
+    defer keep_identity(identity)
+    permits(data.view_of()[0..size.to_u64()], std.bytes.load_u64_le(identity.view_of(), 0), private)
+}
+
+priv fn keep_identity(_identity: std.bytes.Bytes) {}
+
+pub fn windows_acl(fd: std.os.BorrowedFd, private: bool) -> bool needs { Security } {
+    if std.os.target() is .Windows {
+        std.os.with_win32_handle(fd, { handle => check_handle(handle, private) }) ?? false
+    } else { false }
+}
+
+pub fn windows_directory(path: str, private: bool) -> bool needs { std.os.Libc, Security } {
+    let dir = std.os.DirFd.open_dir_nofollow(path) ?? return false
+    defer dir.close_quiet()
+    windows_acl(dir.borrow(), private)
+}
+
+pub fn windows_file(path: str, private: bool) -> bool needs { std.os.Libc, Security } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow(), 0) ?? return false
+    defer std.os.close_quiet(move fd)
+    windows_acl(fd.borrow(), private)
+}
+
+pub fn private_backup(path: str, info: std.sys.Stat) -> bool needs { std.os.Libc, Security } {
+    if std.os.windows() { return windows_file(path, true) }
+    info.mode & 0o777 == 0o600
+}

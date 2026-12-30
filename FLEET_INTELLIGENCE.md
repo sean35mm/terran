@@ -137,10 +137,10 @@ technical readiness. No process lists or continuous usage tracking are needed.
 
 | Source | Safe inference | Limit |
 | --- | --- | --- |
-| [Private inventory](internal/terran/fleet.go) | A configured association with a legacy peer. | Remote row name and platform come from inventory. No enrollment proof. |
-| [Local and SSH summaries](internal/terran/fleet.go) | A successful summary reports Terran version, configuration counts and optional catalog Git state. | An unreachable row's zero counts mean nothing. Missing Git fields are unknown. No fetch, project revision or release verification. |
-| [Doctor](internal/terran/status.go) | A catalog tool was discoverable, possibly outside the current shell's search path. | A shim is not an active runtime. The remote summary only counts missing tools. |
-| [Local Go preflight](internal/terran/preflight.go) | Checks the approved checkout and native toolchain in the adapter's environment. | A matching local Go installation cannot establish a remote runner's availability or guarantee tests pass. |
+| [Private inventory](blood/native/fleet.blood) | A configured association with a legacy peer. | Remote row name and platform come from inventory. No enrollment proof. |
+| [Local and SSH summaries](blood/native/fleet.blood) | A successful summary reports Terran version, configuration counts and optional catalog Git state. | An unreachable row's zero counts mean nothing. Missing Git fields are unknown. No fetch, project revision or release verification. |
+| [Doctor](blood/native/doctor.blood) | A catalog tool was discoverable, possibly outside the current shell's search path. | A shim is not an active runtime. The remote summary only counts missing tools. |
+| [Local Go preflight](blood/native/preflight.blood) | Checks the approved checkout and native toolchain in the adapter's environment. | A matching local Go installation cannot establish a remote runner's availability or guarantee tests pass. |
 
 Preserve the [fixed SSH and output limits](SECURITY.md). Reuse summary
 collection only after scope checks. Calling `FleetStatus` and filtering its
@@ -214,9 +214,9 @@ summaries, neither toolchain conclusion would be supported.
 
 ## Keep history useful without building a monitoring service
 
-Start with the native Go reporter on one host. In a connected fleet the
+Start with the native Blood reporter on one host. In a connected fleet the
 [Laravel Go gateway](ARCHITECTURE.md#a-fleet-read-never-waits-on-a-queue)
-is the reporter. It uses the same Go assessment rules, stores bounded history
+is the reporter. It uses the same assessment rules, stores bounded history
 in its private database and issues live checks without a queue worker. A cloud
 agent can delegate one scoped read through an authorized client. If the gateway
 cannot be reached, say the shared view is unavailable. An explicitly requested

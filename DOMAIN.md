@@ -20,7 +20,7 @@ machines or their history. The first version evaluates one fleet per request.
 | Concept | Identity and relationships | Source of truth |
 | --- | --- | --- |
 | Machine | One stable roster ID per device in the fleet. One display name, optional aliases, declared platform and hardware. | Private roster. Names and hardware descriptions are editable. |
-| Command Center | A machine with one active local Terran enrollment for the managed user environment. A machine can exist without one. | The device's [`Enrollment`](internal/terran/types.go), identified by `CommandCenterID`. |
+| Command Center | A machine with one active local Terran enrollment for the managed user environment. A machine can exist without one. | The device's [`Enrollment`](blood/native/state.blood), identified by `command_center_id`. |
 | Binding | Zero or more named ways to contact a machine. Each links one device to one provider endpoint for specific operations, such as reading a summary or running a job. | Private configuration. A binding references a configured endpoint, never a credential. |
 | Caller | The principal whose access applies to this request. The local user for a local adapter; an authenticated principal for a future remote adapter. | The trusted execution context, never a name supplied by the model. |
 
@@ -136,7 +136,7 @@ last attempt and last measurement per check, configuration exceptions, and
 any assessment. A peer failure affects its own row. Invalid scope or policy
 must stop collection before any peer is contacted.
 
-The existing [inventory and summary](internal/terran/fleet.go) are inputs,
+The existing [inventory and summary](blood/native/fleet.blood) are inputs,
 not a complete report. Map a private roster entry explicitly to a legacy peer.
 Its summary does not prove an enrollment ID, so describe the association as
 configured. `clean` permits held items. `tools_missing` is a count, not the
@@ -157,7 +157,7 @@ writers in the read-only pilot.
 | Concept | Identity and relationships |
 | --- | --- |
 | Role | A human label for a purpose such as mobile development. It can suggest profiles but grants no permissions. |
-| Profile | A named, revisioned selection of existing [item IDs](internal/terran/schema.go). Machines can share profiles and a machine can have several. |
+| Profile | A named, revisioned selection of existing [item IDs](blood/native/targets.blood). Machines can share profiles and a machine can have several. |
 | Assignment | One machine's explicit set of profiles. No assignment preserves current catalog behavior. An assigned empty set selects no items. Preview either transition before changing files. |
 | Desired state | The resolved items for one target, given the assignment, platform and exact catalog revisions. Retain which profiles selected each item. |
 | Hold | A local exception for one item. The planner skips its contents and reports the exception. A hold neither edits the shared profile nor verifies the installed value. |

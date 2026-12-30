@@ -1,0 +1,14 @@
+Package {
+    name: "native"
+    entry: "native.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["SHA256", "CC_SHA256", "renameat2", "renameatx_np", "signal",
+            "BCryptOpenAlgorithmProvider", "BCryptHash", "BCryptCloseAlgorithmProvider",
+            "MoveFileExW", "SetConsoleCtrlHandler", "ReOpenFile", "CloseHandle",
+            "GetKernelObjectSecurity", "OpenProcessToken", "GetTokenInformation", "EqualSid", "IsWellKnownSid"]
+        linux: Link { libs: ["crypto"] }
+        windows: Link { libs: ["advapi32", "bcrypt"] }
+    }
+    deps: [Dep { name: "terran", caps: [] }]
+}

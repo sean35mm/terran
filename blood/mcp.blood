@@ -1,0 +1,130 @@
+namespace terran
+
+// Routing never needs access to IDs, client metadata or private bindings.
+@derive(std.Json)
+pub struct McpFacts {
+    pub parse_error: bool = false
+    pub state: str = ""
+    pub method: str = ""
+    pub notification: bool = false
+    pub params_ok: bool = false
+    pub protocol: str = ""
+    pub tool: str = ""
+    pub args_ok: bool = false
+    pub busy: bool = false
+}
+
+@derive(std.Json)
+pub struct McpDecision {
+    pub op: str
+    pub protocol: str = ""
+    pub code: i64 = 0
+    pub message: str = ""
+}
+
+priv fn rpc_error(code: i64, move message: str) -> McpDecision {
+    McpDecision { op: "error", code, message }
+}
+
+pub fn route_mcp(f: McpFacts) -> McpDecision {
+    if f.parse_error { return rpc_error(-32700, "Parse error") }
+    if f.method.is_empty() { return rpc_error(-32600, "Invalid request") }
+    if f.notification {
+        return match f.method {
+            "notifications/initialized" if f.params_ok && !f.state.is_empty() => McpDecision { op: "ready" },
+            "notifications/cancelled" if f.params_ok => McpDecision { op: "cancel" },
+            _ => McpDecision { op: "ignore" },
+        }
+    }
+    if f.state != "ready" && !(f.method is "initialize" | "ping") {
+        return rpc_error(-32002, "Not initialized")
+    }
+    match f.method {
+        "initialize" => {
+            if !f.state.is_empty() { return rpc_error(-32600, "Already initialized") }
+            if !f.params_ok || f.protocol.is_empty() { return rpc_error(-32602, "Invalid params") }
+            let protocol = if f.protocol == "2025-06-18" { "2025-06-18" } else { "2025-11-25" }
+            McpDecision { op: "initialize", protocol }
+        },
+        "ping" | "tools/list" if !f.params_ok => rpc_error(-32602, "Invalid params"),
+        "ping" => McpDecision { op: "ping" },
+        "tools/list" => McpDecision { op: "list" },
+        "tools/call" => {
+            if !f.params_ok || f.tool != "fleet_status" { return rpc_error(-32602, "Expected fleet_status") }
+            if !f.args_ok { return rpc_error(-32602, "Expected arguments object") }
+            if f.busy { return rpc_error(-32000, "Too many active calls") }
+            McpDecision { op: "call" }
+        },
+        _ => rpc_error(-32601, "Method not found"),
+    }
+}
+
+pub fn report_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '.' | '_' | '-') { return false }
+    }
+    true
+}
+
+pub fn report_revision(revision: str) -> bool {
+    if !(revision.len() is 40 | 64) { return false }
+    for i in 0..revision.len() {
+        let b = revision.byte(i)
+        if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { return false }
+    }
+    true
+}
+
+// The reporter sorts IDs for its refresh key. Reject duplicates.
+pub fn valid_request(data: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let task = data.opt_field("task")?
+    if task is .Some(t) {
+        if t.field("activity")?.as_str()? != "go.test.linux" ||
+            !report_id(t.field("project_id")?.as_str()?) ||
+            !report_revision(t.field("revision")?.as_str()?) { return false }
+    }
+    let requirements = data.opt_field("requirements")? ?? std.json.Cursor.new("[]")
+    if requirements.next_elem()? is .Some(r) {
+        if r.field("capability")?.as_str()? != "environment.os" { return false }
+        let os = r.field("equals")?.as_str()?
+        if !valid_platform(os) || (task.is_some() && os != "linux") { return false }
+        if requirements.next_elem()?.is_some() { return false }
+    }
+    let ids = data.opt_field("device_ids")? ?? std.json.Cursor.new("[]")
+    let previous = ""
+    let count = 0u64
+    while ids.next_elem()? is .Some(item) {
+        let id = item.as_str()?
+        if count >= 128 || !report_id(id) || id <= previous { return false }
+        previous = id
+        count += 1
+    }
+    true
+}
+
+test "report selections are distinct and bounded" {
+    let ids: Vec<str> = ["A._-0", "B"]
+    for i in 100..226 { ids.push("x$i") }
+    let selection = std.json.encode(ids)
+    assert valid_request(std.json.Cursor.new("{\"device_ids\":$selection}"))?
+    ids.push("x226")
+    let too_many = std.json.encode(ids)
+    assert !valid_request(std.json.Cursor.new("{\"device_ids\":$too_many}"))?
+    assert !valid_request(std.json.Cursor.new(r#"{"device_ids":["a","a"]}"#))?
+    assert !report_id("_a") && !report_id("a/b") && !report_id("café")
+}
+
+test "a Linux task requires a full lowercase revision and cannot require another OS" {
+    let task = r#"{"activity":"go.test.linux","project_id":"app","revision":"0123456789abcdef0123456789abcdef01234567"}"#
+    assert valid_request(std.json.Cursor.new("{\"task\":$task}"))?
+    for os in ["darwin", "windows"] {
+        let req = "[{\"capability\":\"environment.os\",\"equals\":\"$os\"}]"
+        assert valid_request(std.json.Cursor.new("{\"requirements\":$req}"))?
+        assert !valid_request(std.json.Cursor.new("{\"task\":$task,\"requirements\":$req}"))?
+    }
+    assert !valid_request(std.json.Cursor.new(r#"{"requirements":[{"capability":"environment.os","equals":"win32"}]}"#))?
+    assert !report_revision("0123456789abcdef0123456789ABCDEF01234567")
+    assert !report_revision("01234567")
+}

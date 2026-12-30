@@ -65,23 +65,9 @@ jobs:
   verify:
     needs: check
     if: needs.check.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - run: python3 scripts/validate-docs.py docs
-      - run: go test -count=1 ./...
-      - run: go test -count=1 -race ./...
-      - run: go vet ./...
-      - run: sh -n install.sh
-      - run: sh -n tests/install_leaf.sh
-      - run: sh tests/install_leaf.sh
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
 
   publish:
     needs: [check, verify]
@@ -93,28 +79,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          go-version-file: go.mod
-          cache: false
-      - name: Build archives and checksums
+          pattern: terran-*
+          merge-multiple: true
+          path: dist
+      - name: Check the complete archive set and generate checksums
         run: |
           set -eu
           version=${{ needs.check.outputs.version }}
-          commit=$GITHUB_SHA
-          date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          mkdir -p dist
-          for os in darwin linux; do
-            for arch in amd64 arm64; do
-              staging=$(mktemp -d)
-              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit -X main.date=$date" -o "$staging/" ./cmd/terran ./cmd/terran-mcp
-              cp README.md LICENSE THIRD_PARTY_NOTICES.md "$staging/"
-              tar -C "$staging" -czf "dist/terran_${version}_${os}_${arch}.tar.gz" terran terran-mcp README.md LICENSE THIRD_PARTY_NOTICES.md
-              rm -rf "$staging"
-            done
+          set -- dist/terran_*.tar.gz dist/terran_*.zip
+          test "$#" = 5
+          for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
+            test -s "dist/terran_${version}_${platform}.tar.gz"
           done
+          test -s "dist/terran_${version}_windows_amd64.zip"
           cp install.sh dist/install.sh
           cd dist
-          sha256sum install.sh terran_*.tar.gz > SHA256SUMS
+          sha256sum install.sh terran_*.tar.gz terran_*.zip > SHA256SUMS
       - name: Publish release once
-        run: gh release create "v${{ needs.check.outputs.version }}" dist/install.sh dist/terran_*.tar.gz dist/SHA256SUMS --target "$GITHUB_SHA" --title "Terran v${{ needs.check.outputs.version }}" --generate-notes
+        run: gh release create "v${{ needs.check.outputs.version }}" dist/install.sh dist/terran_*.tar.gz dist/terran_*.zip dist/SHA256SUMS --target "$GITHUB_SHA" --title "Terran v${{ needs.check.outputs.version }}" --generate-notes

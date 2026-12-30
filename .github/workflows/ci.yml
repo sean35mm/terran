@@ -3,28 +3,148 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            platforms: linux_amd64
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            platforms: linux_arm64
+            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - os: macos-latest
+            target: macos-arm64
+            platforms: darwin_arm64 darwin_amd64
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - run: python3 scripts/validate-docs.py docs
+      - run: sh -n install.sh && sh -n tests/install_leaf.sh && sh tests/install_leaf.sh
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+      - name: Verify and unpack the pinned Blood toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*toolchain: "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$GITHUB_WORKSPACE/blood/workspace.blood")
+          test -n "$version"
+          curl --fail --location --proto '=https' --retry 3 -o blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-${{ matrix.target }}.tar.gz"
+          echo '${{ matrix.sha256 }}  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$PWD/toolchain" >> "$GITHUB_PATH"
+      - name: Build and exercise both binaries on each target
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$VERSION" ]]; then
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            cat > blood/native/version.blood <<EOF
+          namespace native
+          pub const VERSION: str = "$VERSION"
+          pub const COMMIT: str = "$GITHUB_SHA"
+          pub const DATE: str = "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EOF
+          fi
+          mkdir -p dist bin/blood-licenses
+          cp "$RUNNER_TEMP/toolchain/"{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} bin/blood-licenses/
+          for platform in ${{ matrix.platforms }}; do
+            set --
+            if [[ "$platform" == darwin_amd64 ]]; then set -- x86_64-apple-macos; fi
+            sh scripts/build-blood.sh "$@"
+            test "$(bin/terran version)" = "${VERSION:-dev}"
+            sh tests/native.sh
+            python3 tests/fleet.py
+            tar -czf "dist/terran_${VERSION:-dev}_${platform}.tar.gz" README.md LICENSE THIRD_PARTY_NOTICES.md -C bin terran terran-mcp blood-licenses
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.version != ''
         with:
-          go-version-file: go.mod
-          cache: false
-      - run: go test -count=1 ./...
-      - run: go test -count=1 -race ./...
-      - run: go vet ./...
-      - run: go build -trimpath -o bin/ ./cmd/...
-      - run: sh -n install.sh
-      - run: sh -n tests/install_leaf.sh
-      - run: sh tests/install_leaf.sh
+          name: terran-${{ matrix.target }}
+          path: dist/terran_*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: test (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Configure LF checkouts for Blood
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify and install the pinned Blood Windows x64 toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          $workspace = Get-Content -Raw "$env:GITHUB_WORKSPACE/blood/workspace.blood"
+          if ($workspace -notmatch '(?m)^\s*toolchain: "([0-9]+\.[0-9]+\.[0-9]+)"$') { throw 'Missing Blood pin' }
+          $version = $Matches[1]
+          # The upstream installer restores std-store proof timestamps not preserved by ZIP.
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile install.ps1
+          if ((Get-FileHash install.ps1 -Algorithm SHA256).Hash -ne 'f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af') {
+            throw 'Blood installer checksum mismatch'
+          }
+          pwsh -NoProfile -File ./install.ps1 -Version $version -Arch x64 -NoPathUpdate -SkipDoctor `
+            -InstallRoot "$env:RUNNER_TEMP/toolchain" -ExpectedSha256 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+          if ($LASTEXITCODE) { throw 'Blood Windows x64 installation failed' }
+          "$env:RUNNER_TEMP\toolchain\bin" >> $env:GITHUB_PATH
+      - name: Build both binaries with MSVC x64, Windows SDK and LLVM
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 tools not found' }
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if (!$env:WindowsSdkDir) { throw 'Windows SDK not found' }
+          Get-Command clang.exe, lld-link.exe
+          if ($env:VERSION) {
+            if ($env:VERSION -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid release version' }
+            $stamp = @"
+          namespace native
+          pub const VERSION: str = "$env:VERSION"
+          pub const COMMIT: str = "$env:GITHUB_SHA"
+          pub const DATE: str = "$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+          "@
+            $stamp.ReplaceLineEndings("`n") + "`n" | Set-Content blood/native/version.blood -Encoding utf8NoBOM -NoNewline
+          }
+          ./scripts/build-blood.ps1
+          $expected = if ($env:VERSION) { $env:VERSION } else { 'dev' }
+          if ((./bin/terran.exe version) -ne $expected) { throw 'Unexpected Terran version' }
+      - run: pwsh -NoProfile -File tests/windows.ps1
+      - name: Package the tested Windows binaries and licenses
+        run: |
+          $version = if ($env:VERSION) { $env:VERSION } else { 'dev' }
+          New-Item -ItemType Directory -Path dist, bin/blood-licenses | Out-Null
+          foreach ($file in 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt') {
+            Copy-Item "$env:RUNNER_TEMP/toolchain/$file" bin/blood-licenses/
+          }
+          Compress-Archive -LiteralPath README.md, LICENSE, THIRD_PARTY_NOTICES.md, bin/terran.exe, bin/terran-mcp.exe, bin/blood-licenses `
+            -DestinationPath "dist/terran_${version}_windows_amd64.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.version != ''
+        with:
+          name: terran-windows-x86_64
+          path: dist/terran_*.zip
+          if-no-files-found: error

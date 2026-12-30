@@ -1,0 +1,272 @@
+namespace native
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Task { pub activity: str, pub project_id: str, pub revision: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Requirement { pub capability: str, pub equals: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    pub device_ids: Option<Vec<str>> = .None
+    pub refresh: bool = false
+    pub task: Option<Task> = .None
+    pub requirements: Vec<Requirement> = []
+}
+
+pub fn parse_request(raw: str) -> Request fails { Invalid } {
+    let invalid = Invalid { message: "invalid_request" }
+    if raw.len() > 64 << 10 { fail invalid }
+    let doc = std.json.Doc.parse_bytes(raw) ?? fail invalid
+    let root = doc.root()
+    if !root.is_object() || !unique_keys(root) { fail invalid }
+    // Option accepts JSON null. Only omission can mean "all devices".
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        if field.value.is_null() { fail invalid }
+    }
+    let q = std.json.decode<Request>(raw) ?? fail invalid
+    if q.device_ids.take() is .Some(ids) {
+        ids.sort()
+        q.device_ids = .Some(ids)
+    }
+    let data = std.json.encode(q)
+    if !(terran.valid_request(std.json.Cursor.new(data)) ?? false) { fail invalid }
+    q
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Project {
+    pub id: str = ""
+    pub revision: str = ""
+    pub minimum_go: str = ""
+    pub checkout: str = ""
+    pub permission: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RosterDevice {
+    id: str
+    @std.Json(omit_empty) legacy_name: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Roster {
+    schema_version: u64 = 0
+    local_id: str
+    enrollment_id: str = ""
+    @std.Json(omit_empty) devices: Vec<RosterDevice> = []
+    @std.Json(omit_empty) projects: Vec<Project> = []
+}
+
+pub struct Device { pub id: str, pub route: str, pub peer: Peer = Peer {} }
+
+pub struct Scope {
+    pub paths: Roots
+    pub enrollment: Enrollment = Enrollment { schema_version: 0 }
+    pub local_error: str = ""
+    pub devices: Vec<Device> = []
+    pub project: Project = Project {}
+    pub digest: str = ""
+    pub bindings: Map<str, str> = Map.new<str, str>()
+}
+
+priv fn safe_report_dir(path: str) -> bool needs { std.os.Libc, Security } {
+    let info = (metadata(path) ?? return false) ?? return true
+    if std.os.windows() { return windows_directory(path, true) }
+    info.mode & 0o777 == 0o700 && (try trusted_dir(path, "private directory")).is_ok()
+}
+
+priv fn read_roster(s: Scope) -> Roster needs { std.sys.Fs, std.os.Libc, Security } fails { Invalid } {
+    let invalid = Invalid { message: "invalid_roster" }
+    let path = std.path.join(s.paths.config, "terran/fleet.json")
+    let bytes = read_trusted(path, "fleet roster", 1 << 20, true) ?? fail invalid
+    let id = s.enrollment.command_center_id
+    if bytes is .Some(data) {
+        if !unique_json(data.view_of()) { fail invalid }
+        let r = std.json.decode_bytes<Roster>(data.view_of()) ?? fail invalid
+        if r.schema_version != 1 || !terran.report_id(r.local_id) || r.devices.len() > 127 || r.projects.len() > 64 {
+            fail invalid
+        }
+        if id.is_empty() || r.enrollment_id != id { fail Invalid { message: "enrollment_mismatch" } }
+        return r
+    }
+    Roster { local_id: if s.local_error.is_empty() { id.clone() } else { "local" } }
+}
+
+// The Go reporter hashes the compact encoding/json representation, including
+// untagged Paths and device fields in declaration order. Holds affect a
+// measurement, not its owner. Only Home retains its original spelling.
+priv fn binding_owner(s: Scope, local_id: str) -> str {
+    let config = std.path.join(s.paths.config, "terran")
+    let state = std.path.join(s.paths.state, "terran")
+    let identity = s.enrollment.clone()
+    identity.holds = []
+    let out = std.json.Writer.new()
+    out.begin_array()
+    out.begin_object()
+    out.field_str("Home", s.paths.home)
+    out.field_str("ConfigBase", s.paths.config)
+    out.field_str("StateBase", s.paths.state)
+    out.field_str("ConfigDir", config)
+    out.field_str("StateDir", state)
+    out.field_str("BackupDir", std.path.join(state, "backups"))
+    out.field_str("ConfigFile", std.path.join(config, "config.json"))
+    out.field_str("Receipt", std.path.join(state, "receipt.json"))
+    out.field_str("Lock", std.path.join(state, "lock"))
+    out.field_str("CodexHome", s.paths.codex)
+    out.end_object()
+    out.value(identity)
+    out.str(local_id)
+    out.str(s.local_error)
+    out.end_array()
+    go_json(out.finish())
+}
+
+priv fn device_json(d: Device) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("ID", d.id)
+    out.field_str("Route", d.route)
+    out.field("Peer", d.peer)
+    out.end_object()
+    go_json(out.finish())
+}
+
+// History is per binding. Active reads depend on the complete roster, even
+// when a caller selected only a subset of devices.
+priv fn bind_scope(mut s: Scope, r: Roster) needs { Digest } fails { Invalid } {
+    let owner = binding_owner(s, r.local_id)
+    for d in s.devices {
+        if d.route != "inventory" { s.bindings.insert(d.id.clone(), sha("$owner${device_json(d)}")?) }
+    }
+    for p in r.projects {
+        if p.permission != "denied" {
+            s.bindings.insert("${r.local_id}:${p.id}", sha("$owner${go_json(std.json.encode(p))}")?)
+        }
+    }
+    let keys = s.bindings.keys()
+    keys.sort()
+    let out = std.json.Writer.new()
+    out.begin_array()
+    out.value(r)
+    out.begin_object()
+    for key in keys { out.field_str(key, s.bindings.get(key) ?? fail Invalid { message: "unsafe_state" }) }
+    out.end_object()
+    out.end_array()
+    s.digest = sha(go_json(out.finish()))?
+}
+
+pub fn resolve_scope(q: Request) -> Scope needs { std.sys.Fs, std.sys.Env, std.os.Libc, Security, Digest } fails { Invalid } {
+    let unsafe = Invalid { message: "unsafe_state" }
+    let paths = roots() ?? fail unsafe
+    // Preserve the original HOME spelling for Go history bindings on Unix.
+    if !std.os.windows() { paths.home = (std.sys.Env.var_strict("HOME") ?? fail unsafe) ?? fail unsafe }
+    resolve_at(q, move paths)?
+}
+
+priv fn resolve_at(q: Request, move paths: Roots) -> Scope needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    if !safe_report_dir(std.path.join(paths.config, "terran")) { fail Invalid { message: "unsafe_state" } }
+    let s = Scope { paths }
+    try {
+        s.enrollment = enrollment_from(config_bytes(s.paths, "report")?)?
+        if !terran.report_id(s.enrollment.command_center_id) || !local_path(s.enrollment.repository_path) {
+            s.local_error = "unsafe_state"
+        }
+    } catch { Diagnostic { code, .. } => s.local_error = code }
+    if !safe_report_dir(std.path.join(s.paths.state, "terran")) {
+        s.local_error = "unsafe_state"
+    } else if s.local_error == "not_enrolled" {
+        let receipt = std.path.join(s.paths.state, "terran/receipt.json")
+        if !((try metadata(receipt)) is .Ok(.None)) { s.local_error = "unsafe_state" }
+    }
+
+    let r = read_roster(s)?
+    let invalid = Invalid { message: "invalid_roster" }
+    let ids = Set.new<str>()
+    let _ = ids.insert(r.local_id.clone())
+    s.devices.push(Device { id: r.local_id.clone(), route: "local" })
+    let peers = Map.new<str, Peer>()
+    let seen = Set.new<str>()
+    for d in r.devices {
+        if !terran.report_id(d.id) || !ids.insert(d.id.clone()) { fail invalid }
+        if d.legacy_name.is_empty() {
+            s.devices.push(Device { id: d.id.clone(), route: "inventory" })
+            continue
+        }
+        if peers.is_empty() {
+            let overlay = s.enrollment.overlay_path
+            trusted_dir(overlay, "overlay") ?? fail invalid
+            let entries = inventory(overlay) ?? fail invalid
+            for cc in entries { peers.insert(cc.name.clone(), cc.clone()) }
+        }
+        let peer = peers.get(d.legacy_name) ?? fail invalid
+        if peer.name == s.enrollment.display_name || !seen.insert(peer.ssh.clone()) { fail invalid }
+        s.devices.push(Device { id: d.id.clone(), route: "legacy", peer })
+    }
+    let projects = Set.new<str>()
+    for p in r.projects {
+        if !terran.report_id(p.id) || !projects.insert(p.id.clone()) || !terran.report_revision(p.revision)
+            || terran.go_release(p.minimum_go) == 0 || !absolute_path(p.checkout)
+            || !(p.permission is "allowed" | "needs_approval" | "denied") {
+            fail invalid
+        }
+        if q.task is .Some(t) && t.project_id == p.id && t.revision == p.revision { s.project = p.clone() }
+    }
+    if q.task.is_some() && s.project.id.is_empty() { fail Invalid { message: "task_unresolved" } }
+    bind_scope(mut s, r) ?? fail Invalid { message: "unsafe_state" }
+    if q.device_ids is .Some(selected) {
+        for id in selected {
+            if !ids.contains(id) { fail Invalid { message: "selection_unavailable" } }
+        }
+        s.devices.retain { d => selected.contains(d.id) }
+    }
+    s.devices.sort_by { a, b => a.id.cmp(b.id) }
+    s
+}
+
+// Workers re-read private state at the roots captured before spawning.
+pub fn current(s: Scope, q: Request) -> bool needs { std.sys.Fs, std.os.Libc, Security, Digest } {
+    let next = resolve_at(q, s.paths.clone()) ?? return false
+    next.digest == s.digest
+}
+
+test "roster requests distinguish omitted, empty and sorted selections" {
+    assert parse_request("{}")?.device_ids.is_none()
+    assert parse_request(r#"{"device_ids":[]}"#)?.device_ids.get()?.is_empty()
+    let q = parse_request(r#"{"device_ids":["b","a"],"refresh":true}"#)?
+    assert q.refresh && q.device_ids.get()?[0] == "a"
+    for bad in ["[]", "{} {}", r#"{"device_ids":null}"#, r#"{"device_ids":["a","b","a"]}"#,
+        r#"{"DEVICE_IDS":[]}"#, r#"{"device_ids":[],"device_\u0069ds":["a"]}"#, r#"{"task":null}"#,
+        r#"{"requirements":[{"capability":"environment.os","equals":"linux","other":0}]}"#] {
+        assert (try parse_request(bad)) is .Err(Invalid { message: "invalid_request" })
+    }
+}
+
+test "roster history bindings and full scope digest match Go encoding/json" {
+    provide { Digest } {
+        let r = std.json.decode<Roster>(r#"{"schema_version":1,"local_id":"desk","enrollment_id":"cc-1",
+            "devices":[{"id":"z"},{"id":"b","legacy_name":"Other"}],
+            "projects":[{"id":"app","revision":"0123456789abcdef0123456789abcdef01234567",
+                "minimum_go":"1.24.0","checkout":"/repo&","permission":"allowed"}]}"#)?
+        let s = Scope {
+            paths: Roots { home: "/fixture", config: "/config", state: "/state", codex: "/codex" },
+            enrollment: Enrollment { repository_id: "repo", repository_path: "/repo&", command_center_id: "cc-1",
+                display_name: "Self", overlay_id: "overlay", overlay_path: "/overlay", holds: ["skill/agents/abc"] },
+            devices: [Device { id: "desk", route: "local" }, Device { id: "z", route: "inventory" },
+                Device { id: "b", route: "legacy", peer: Peer { name: "Other", platform: "darwin", ssh: "other", user: "user" } }],
+        }
+        bind_scope(mut s, r)?
+        assert s.bindings.len() == 3 && !s.bindings.contains("z")
+        assert s.bindings.get("desk")? == "48e9cb9772246f70bbacb64a64a2a4432e4e11b72043d5c0367161cc433e92ad"
+        assert s.bindings.get("b")? == "f9eceaa4aab5d223afdfe3242cc5435c1e22e5e516e12871215d0f403efd2204"
+        assert s.bindings.get("desk:app")? == "9849a4d80e87aa97679efa5abe80800e1913426ae81a8031836dc3d616c49121"
+        assert s.digest == "2d286af8ed74c6a6cc3e935d1461f63f3c4a2b6e858d1fa752550a257d42081e"
+    }
+}

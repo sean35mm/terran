@@ -1,0 +1,259 @@
+namespace native
+
+pub fn go_arch() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => "amd64",
+        .Some(.Aarch64) => "arm64",
+        .None => "unknown",
+    }
+}
+
+// The entire inspection shares one absolute monotonic deadline. Never give a
+// child a zero timeout: that would disable its timeout rather than cancel it.
+pub fn local_preflight(root: str, revision: str, deadline: u64, env: Environment) -> (str, str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, Security } {
+    if !std.os.linux() || std.sys.Clock.now() >= deadline || !std.path.is_abs(root)
+        || !std.path.is_normalized(root) || root.contains("\x00") || !terran.report_revision(revision) {
+        return ("unknown", "unknown")
+    }
+    let before = (metadata(root) ?? return ("unknown", "unknown")) ?? return ("missing_checkout", "unknown")
+    if !(before.kind is .Dir) { return ("unknown", "unknown") }
+    let checkout = project_checkout(root, revision, deadline)
+    if checkout != "match" { return (checkout, "unknown") }
+    let version = active_local_go(deadline, env)
+    let state = project_checkout(root, revision, deadline)
+    let after = metadata(root) ?? .None
+    if std.sys.Clock.now() >= deadline { return ("unknown", "unknown") }
+    if after is .Some(st) && before.dev == st.dev && before.inode == st.inode {
+        if state == "unknown" { return ("unknown", "unknown") }
+        if state == "match" { return ("match", version) }
+    }
+    ("context_changed", "unknown")
+}
+
+// No PATH shims, inherited Git overrides, user config, transports, hooks,
+// replacement refs or optional writes. Even a successful warning is unreliable.
+priv fn project_git(root: str, deadline: u64, args: Vec<str>) -> Option<Vec<u8>>
+    needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["--no-optional-locks", "--no-replace-objects", "-C", root.clone(),
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
+        "-c", "core.filemode=true", "-c", "core.trustctime=true", "-c", "core.checkstat=default", "-c", "core.ignorecase=false"]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0"])
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .None }
+    cmd.timeout_ns = deadline - now
+    let result = std.sys.run_bytes(cmd, 4 << 20) ?? return .None
+    if !(result.status is .Code(0)) || result.truncated || result.timed_out || !result.stderr.is_empty()
+        || std.sys.Clock.now() >= deadline { return .None }
+    .Some(result.stdout)
+}
+
+// Older Git interprets core.fsmonitor=false as an executable hook name.
+priv fn supported_git(output: [u8]) -> bool {
+    let text = std.bytes.to_str_ascii(output) ?? return false
+    let version = text.strip_prefix("git version ") ?? return false
+    let parts = version.trim().splitn(".", 3)
+    if parts.len() < 2 { return false }
+    let major = std.num.parse_u64(parts[0]) ?? return false
+    let minor = std.num.parse_u64(parts[1]) ?? return false
+    major > 2 || (major == 2 && minor >= 36)
+}
+
+// Check raw NUL-terminated records: Git paths need not be UTF-8. Reject
+// filters and partial clones before reading any objects or the index, then
+// reject hidden edits (lowercase/S tags) and submodules before status.
+priv fn safe_git_records(data: [u8], config: bool) -> bool {
+    let start = 0u64
+    while start < data.len() {
+        let end = std.bytes.find_byte(data, start, data.len(), 0)
+        if end == data.len() { return false }
+        let item = data[start..end]
+        if config {
+            if std.bytes.starts_with(item, "filter.") || std.bytes.eq(item, "core.worktree")
+                || std.bytes.eq(item, "extensions.partialclone") || std.bytes.ends_with(item, ".promisor")
+                || std.bytes.ends_with(item, ".partialclonefilter") { return false }
+        } else if !std.bytes.starts_with(item, "H ") || std.bytes.starts_with(item, "H 160000 ") {
+            return false
+        }
+        start = end + 1
+    }
+    true
+}
+
+priv fn project_checkout(root: str, revision: str, deadline: u64) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, Security } {
+    if (std.path.resolve(root) ?? return "unknown") != root { return "unknown" }
+    trusted_dir(root, "project") ?? return "unknown"
+    let meta = (metadata(std.path.join(root, ".git")) ?? return "unknown") ?? return "missing_checkout"
+    if !(meta.kind is .Dir | .File) { return "unknown" }
+    let version = project_git(root, deadline, ["--version"]) ?? return "unknown"
+    if !supported_git(version.view_of()) { return "unknown" }
+    let keys = project_git(root, deadline, ["config", "--includes", "--name-only", "--null", "--list"]) ?? return "unknown"
+    if !safe_git_records(keys.view_of(), true) { return "unknown" }
+    let verify: Vec<str> = ["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]
+    let head = project_git(root, deadline, verify) ?? return "unknown"
+    let text = std.bytes.to_str(head.view_of()) ?? return "unknown"
+    let id = (text.strip_suffix("\n") ?? return "unknown").strip_prefix("$root\n") ?? return "unknown"
+    if !terran.report_revision(id) { return "unknown" }
+    if id != revision { return "wrong_revision" }
+    let index = project_git(root, deadline, ["ls-files", "-vz", "--stage"]) ?? return "unknown"
+    if !safe_git_records(index.view_of(), false) { return "unknown" }
+    let status = project_git(root, deadline, ["status", "--porcelain", "-z", "--untracked-files=all",
+        "--ignore-submodules=dirty", "--no-renames"]) ?? return "unknown"
+    if !status.is_empty() { return "dirty_checkout" }
+    // Ignored generated sources can still participate in a Go build.
+    let ignored = project_git(root, deadline, ["ls-files", "-oz", "--ignored", "--exclude-standard", "--",
+        "*.go", "*.mod", "*.sum", "*.work", "*.s", "*.S", "*.syso", "*.c", "*.h", "*.cc", "*.cpp"]) ?? return "unknown"
+    if !ignored.is_empty() { return "unknown" }
+    let last = project_git(root, deadline, verify) ?? return "unknown"
+    if !std.bytes.eq(head.view_of(), last.view_of()) { return "context_changed" }
+    "match"
+}
+
+priv fn active_local_go(deadline: u64, env: Environment) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    if (!env.goos.is_empty() && env.goos != "linux") || (!env.goarch.is_empty() && env.goarch != env.arch) { return "unknown" }
+    if env.path.is_empty() { return "missing" }
+    // Only definite absence permits looking past a PATH entry. Never run a
+    // shim, activate a workspace, or start either tool to learn its version.
+    for dir in env.path.split(":") {
+        if std.sys.Clock.now() >= deadline || !std.path.is_abs(dir) { return "unknown" }
+        let candidate = std.path.normalize(std.path.join(dir, "go"))
+        if (metadata(candidate) ?? return "unknown").is_none() { continue }
+        let bin = std.path.resolve(candidate) ?? return "unknown"
+        let root = parent_of(parent_of(bin))
+        if !env.goroot.is_empty() {
+            if !std.path.is_abs(env.goroot) { return "unknown" }
+            root = std.path.resolve(env.goroot) ?? return "unknown"
+        }
+        let version = native_go_binary(bin, "cmd/go", env.arch)
+        if version.is_empty() || std.sys.Clock.now() >= deadline { return "unknown" }
+        let compiler = std.path.resolve(std.path.join(root, "pkg/tool/linux_${env.arch}/compile")) ?? return "unknown"
+        if native_go_binary(compiler, "cmd/compile", env.arch) != version { return "unknown" }
+        return version
+    }
+    "missing"
+}
+
+// Read only bounded ELF metadata using the same descriptor throughout.
+// File-supplied offsets and lengths must fit before allocating or seeking.
+priv fn elf_read(fd: std.os.Fd, size: u64, offset: u64, length: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if length > 1 << 20 || offset > size || length > size - offset { return .None }
+    let bytes = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, offset, length, mut bytes) ?? return .None) != length { return .None }
+    .Some(bytes)
+}
+
+priv fn native_go_binary(bin: str, command: str, arch: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let before = (metadata(bin) ?? return "") ?? return ""
+    if !(before.kind is .File) { return "" }
+    let dir = std.os.DirFd.open_dir(parent_of(bin)) ?? return ""
+    defer dir.close_quiet()
+    if !dir.access_bytes(std.path.file_name(bin) ?? return "", std.os.X_OK) { return "" }
+    let fd = std.sys.Fs.open(bin, .ReadNonBlockNoFollow) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return ""
+    if !(info.kind is .File) || info.dev != before.dev || info.inode != before.inode { return "" }
+    // ELF64 little-endian executable or PIE, with a named .go.buildinfo
+    // section. A script or an arbitrary embedded magic string isn't evidence.
+    let header = elf_read(fd, info.len, 0, 64) ?? return ""
+    let h = header.view_of()
+    let machine = std.bytes.load_u16_le(h, 18)
+    if !std.bytes.starts_with(h, "\x7fELF\x02\x01\x01") || !(std.bytes.load_u16_le(h, 16) is 2 | 3)
+        || !((machine == 62 && arch == "amd64") || (machine == 183 && arch == "arm64"))
+        || std.bytes.load_u16_le(h, 54) != 56 || std.bytes.load_u16_le(h, 58) != 64 { return "" }
+    let count = std.bytes.load_u16_le(h, 60).to_u64()
+    let names = std.bytes.load_u16_le(h, 62).to_u64()
+    if names >= count { return "" }
+    let sections = elf_read(fd, info.len, std.bytes.load_u64_le(h, 40), count * 64) ?? return ""
+    let table = sections.view_of()
+    let strings = elf_read(fd, info.len, std.bytes.load_u64_le(table, names * 64 + 24),
+        std.bytes.load_u64_le(table, names * 64 + 32)) ?? return ""
+    for i in 0..count {
+        let at = i * 64
+        let name = std.bytes.load_u32_le(table, at).to_u64()
+        if name >= strings.len() || !std.bytes.starts_with(strings.view_of()[name..], ".go.buildinfo\x00") { continue }
+        if std.bytes.load_u32_le(table, at + 4) != 1 || std.bytes.load_u64_le(table, at + 8) & 3 != 3 { return "" }
+        let addr = std.bytes.load_u64_le(table, at + 16)
+        let offset = std.bytes.load_u64_le(table, at + 24)
+        let length = std.bytes.load_u64_le(table, at + 32)
+        // debug/buildinfo reads at the virtual address. Require the section
+        // bytes to actually be mapped there by a file-backed PT_LOAD segment.
+        let n = std.bytes.load_u16_le(h, 56).to_u64()
+        let programs = elf_read(fd, info.len, std.bytes.load_u64_le(h, 32), n * 56) ?? return ""
+        let ph = programs.view_of()
+        for j in 0..n {
+            let p = j * 56
+            if std.bytes.load_u32_le(ph, p) != 1 { continue }
+            let start = std.bytes.load_u64_le(ph, p + 8)
+            let base = std.bytes.load_u64_le(ph, p + 16)
+            let size = std.bytes.load_u64_le(ph, p + 32)
+            if offset < start || addr < base || offset - start != addr - base || length > size || offset - start > size - length { continue }
+            let data = elf_read(fd, info.len, offset, length) ?? return ""
+            return go_build_info(data.view_of(), command, arch)
+        }
+        return ""
+    }
+    ""
+}
+
+// Go 1.18+ inline build info: 32-byte header, then two uvarint-length
+// strings. The module text has a 16-byte sentinel on either side.
+priv fn go_build_info(data: [u8], command: str, arch: str) -> str {
+    if data.len() < 33 || data[0] != 0xff || !std.bytes.starts_with(data[1..], " Go buildinf:\x08\x02") { return "" }
+    // All stable versions accepted by the roster fit a one-byte length.
+    let end = 33 + data[32].to_u64()
+    if end >= data.len() || data[32] >= 128 { return "" }
+    let go = std.bytes.to_str_ascii(data[33..end]) ?? return ""
+    let version = go.strip_prefix("go") ?? return ""
+    if terran.go_release(version) == 0 { return "" }
+    if bind.read_uleb128(data, end) is .Ok { value, next } {
+        if value < 33 || value > data.len() - next { return "" }
+        let text = std.bytes.to_str(data[next + 16..next + value - 16]) ?? return ""
+        if !text.ends_with("\n") { return "" }
+        let path = false
+        let os = false
+        let target = false
+        let start = 0u64
+        while start < text.len() {
+            let stop = text.find_byte_in(start, text.len(), '\n')
+            let line = text[start..stop]
+            if line.starts_with("path\t") { path = line == "path\t$command" }
+            if line.starts_with("build\tGOOS=") { os = line == "build\tGOOS=linux" }
+            if line.starts_with("build\tGOARCH=") { target = line == "build\tGOARCH=$arch" }
+            start = stop + 1
+        }
+        if path && os && target { return version }
+    }
+    ""
+}
+
+test "preflight rejects hook-capable Git, filters, partial clones and hidden index edits" {
+    assert !supported_git("git version 2.35.9\n") && supported_git("git version 2.36.0\n")
+    assert safe_git_records("core.filemode\x00", true)
+    assert !safe_git_records("core.filemode\x00filter.name.clean\x00", true)
+    assert !safe_git_records("remote.origin.partialclonefilter\x00", true)
+    assert safe_git_records("H 100644 file\x00", false)
+    assert !safe_git_records("H 100644 file\x00h 100644 hidden\x00", false)
+    assert !safe_git_records("S 100644 hidden\x00", false)
+    assert !safe_git_records("H 160000 submodule\x00", false)
+}
+
+test "preflight reads only complete native command build info" {
+    let blob = std.bytes.Bytes.new()
+    blob.push_byte(0xff)
+    blob.push_str(" Go buildinf:\x08\x02")
+    blob.push_u64_le(0)
+    blob.push_u64_le(0)
+    blob.push_str("\x08go1.24.3")
+    let module = "0123456789abcdefpath\tcmd/go\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n0123456789abcdef"
+    blob.push_byte(module.len().to_u8())
+    blob.push_str(module)
+    assert go_build_info(blob.view_of(), "cmd/go", "amd64") == "1.24.3"
+    assert go_build_info(blob.view_of(), "cmd/compile", "amd64").is_empty()
+    assert go_build_info(blob.view_of(), "cmd/go", "arm64").is_empty()
+    blob.truncate(blob.len() - 1)
+    assert go_build_info(blob.view_of(), "cmd/go", "amd64").is_empty()
+}

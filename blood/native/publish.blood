@@ -1,0 +1,281 @@
+namespace native
+
+// rename(2) would silently discard a competing writer's destination. Use
+// the platforms' exclusive variants for files, directories and links alike.
+pub extern service Publish {
+    fn linux(old: i32, @ptr from: [u8], new_dir: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn mac(old: i32, @ptr from: [u8], new_dir: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn console(handler: u64, ignore: i32) -> i32 = "SetConsoleCtrlHandler";
+}
+
+priv fn exclusive(from: str, to: str) needs { std.os.Libc, Publish } fails { Invalid } {
+    let invalid = Invalid { message: "cannot move $from to $to without overwrite" }
+    let src = std.os.DirFd.open_dir_nofollow(parent_of(from)) ?? fail invalid
+    defer src.close_quiet()
+    let dst = std.os.DirFd.open_dir_nofollow(parent_of(to)) ?? fail invalid
+    defer dst.close_quiet()
+    if std.os.target() is .Windows {
+        // WRITE_THROUGH only. Never replace a competing file or copy across volumes.
+        let source = std.path.OsPath.from_str(from).to_win32_wide() ?? fail invalid
+        let target = std.path.OsPath.from_str(to).to_win32_wide() ?? fail invalid
+        if Publish.move_file(source.view_of(), target.view_of(), 8) == 0 { fail invalid }
+    } else {
+        let a = "${std.path.file_name(from) ?? fail invalid}\x00"
+        let b = "${std.path.file_name(to) ?? fail invalid}\x00"
+        if std.os.linux() {
+            let _ = Publish.linux(src.raw_fd(), a, dst.raw_fd(), b, std.os.RENAME_NOREPLACE) ?? fail invalid
+        } else {
+            let _ = Publish.mac(src.raw_fd(), a, dst.raw_fd(), b, std.os.RENAME_EXCL) ?? fail invalid
+        }
+    }
+}
+
+priv fn sync_parent(path: str) needs { std.os.Libc } fails { Invalid } {
+    let invalid = Invalid { message: "cannot sync parent of $path" }
+    let dir = std.os.DirFd.open_dir_nofollow(parent_of(path)) ?? fail invalid
+    defer dir.close_quiet()
+    dir.sync() ?? fail invalid
+}
+
+pub struct Identity { pub info: std.sys.Stat, pub hash: str, pub collision: bool = false }
+
+pub fn verify(path: str, expected: Identity) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let changed = Invalid { message: "$path changed during apply" }
+    let st = metadata(path)? ?? fail changed
+    if !same_file(st, expected.info) || st.mode != expected.info.mode { fail changed }
+    let hash = if expected.collision || st.kind is .Symlink { content_hash(path)? }
+        else if st.kind is .Dir { skill_hash(path, false)? }
+        else {
+            let bytes = read_trusted(path, "managed file", 4 << 20, false)? ?? fail changed
+            sha(bytes.view_of())?
+        }
+    if hash != expected.hash { fail changed }
+}
+
+pub fn check_backup(paths: Roots, path: str) needs { std.os.Libc, Security } fails { Invalid } {
+    let base = std.path.join(paths.state, "terran")
+    if !std.path.is_under_in(std.path.host_flavor(), path, base) { fail Invalid { message: "backup directory is unsafe" } }
+    let dir = parent_of(path)
+    loop {
+        if metadata(dir)?.is_some() { trusted_dir(dir, "backup directory")? }
+        if dir == base { break }
+        dir = parent_of(dir)
+    }
+}
+
+pub struct CreatedDir { path: str, info: std.sys.Stat }
+
+priv fn parents(paths: Roots, path: str, backup: bool, mut created: Vec<CreatedDir>)
+    needs { std.sys.Fs, std.os.Libc, Security } fails { Invalid } {
+    if backup { check_backup(paths, path)? } else { let _ = resolve_destination(paths, path)? }
+    let existing = existing_parent(path)?
+    let dirs: Vec<str> = []
+    let current = parent_of(path)
+    while current != existing { dirs.push(current.clone()); current = parent_of(current) }
+    dirs.reverse()
+    for dir in dirs {
+        let invalid = Invalid { message: "cannot create directory $dir" }
+        std.os.mkdir(dir, if backup { 0o700 } else { 0o755 }) ?? fail invalid
+        created.push(CreatedDir { path: dir.clone(), info: metadata(dir)? ?? fail invalid })
+        sync_parent(dir)?
+    }
+    if backup {
+        check_backup(paths, path)?
+        let dir = std.os.DirFd.open_dir_nofollow(parent_of(path)) ?? fail Invalid { message: "unsafe backup directory" }
+        defer dir.close_quiet()
+        if std.os.windows() {
+            if !windows_acl(dir.borrow(), true) { fail Invalid { message: "unsafe backup directory ACL" } }
+        } else { std.os.fchmod(dir.raw_fd(), 0o700) ?? fail Invalid { message: "cannot secure backup directory" } }
+    } else {
+        let _ = resolve_destination(paths, path)?
+        check_parent(path)?
+    }
+}
+
+// One entry per physical destination. An empty hash means removal. Entries
+// with check_only still participate in preflight and pre-commit verification.
+pub struct Change {
+    pub index: u64
+    pub path: str
+    pub before: Option<Identity> = .None
+    pub original: Option<std.bytes.Bytes> = .None
+    pub check_only: bool = false
+    pub skill: bool = false
+    pub backup: bool = false
+    pub skill_backup: str = ""
+    pub source: str = ""
+    pub text: str = ""
+    pub mode: u32 = 0o644
+    pub hash: str = ""
+    // Updated immediately after each successful rename, before any fallible work.
+    pub displaced: str = ""
+    pub installed: Option<Identity> = .None
+}
+
+pub fn install(paths: Roots, mut change: Change, mut created: Vec<CreatedDir>)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, Security, Digest, Publish } fails { Invalid } {
+    let path = change.path
+    if change.check_only { return }
+    parents(paths, path, change.backup, mut created)?
+    let root = parent_of(path)
+    let id = random_id()?
+    let leaf = ".terran-stage-$id"
+    let stage = std.path.join(root, leaf)
+    let invalid = Invalid { message: "cannot stage $path" }
+    let staged: Option<Identity> = .None
+    errdefer {
+        if staged is .Some(expected) && change.installed.is_none() && (try verify(stage, expected)).is_ok() {
+            if change.skill { let _ = try remove_tree(stage) } else { std.os.unlink_quiet(stage) }
+        }
+    }
+    if !change.hash.is_empty() {
+        if change.skill {
+            stage_skill(change.source, stage, change.hash)?
+        } else {
+            let dir = std.os.DirFd.open_dir_nofollow(root) ?? fail invalid
+            defer dir.close_quiet()
+            if change.source.is_empty() {
+                stage_file(dir, leaf, change.text, change.mode)?
+            } else {
+                let data = read_trusted(change.source, "apply source", 4 << 20, false)? ?? fail invalid
+                if sha(data.view_of())? != change.hash { fail Invalid { message: "${change.source} changed during apply" } }
+                stage_file(dir, leaf, data.view_of(), change.mode)?
+            }
+        }
+        let info = metadata(stage)? ?? fail invalid
+        staged = .Some(Identity { info, hash: change.hash.clone() })
+        if !std.os.windows() && !change.skill && (info.mode & 0o777).to_u32() != change.mode { fail invalid }
+    }
+    if change.before is .Some(old) {
+        // Keep the preimage for a writer that still has the old inode open
+        // after displacement. Its later bytes must survive in quarantine.
+        if !change.skill {
+            let bytes = read_trusted(path, "managed file", 4 << 20, false)? ?? fail invalid
+            if sha(bytes.view_of())? != old.hash { fail Invalid { message: "$path changed during apply" } }
+            change.original = .Some(move bytes)
+        }
+        let saved = change.skill_backup.clone()
+        if !saved.is_empty() {
+            parents(paths, saved, true, mut created)?
+        } else if change.skill {
+            saved = std.path.join(root, ".terran-old-${std.path.file_name(path) ?? fail invalid}-$id")
+        } else {
+            let dir = std.path.join(root, ".terran-quarantine-$id")
+            std.os.mkdir(dir, 0o700) ?? fail invalid
+            saved = std.path.join(dir, "displaced")
+        }
+        try {
+            verify(path, old)?
+            exclusive(path, saved)?
+        } catch { Invalid { message } => {
+            if !change.skill { std.os.rmdir(parent_of(saved)) ?? fail Invalid { message: "$message; cannot clean up ${parent_of(saved)}" } }
+            fail Invalid { message }
+        } }
+        change.displaced = saved.clone()
+        sync_parent(saved)?
+        sync_parent(path)?
+        verify(saved, old)?
+    }
+    if staged is .Some(expected) {
+        exclusive(stage, path)?
+        change.installed = .Some(expected.clone())
+        sync_parent(path)?
+        verify(path, expected)?
+    }
+}
+
+pub fn verify_change(paths: Roots, change: Change) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    if change.backup { check_backup(paths, change.path)? } else {
+        let _ = resolve_destination(paths, change.path)?
+        check_parent(change.path)?
+    }
+    if !change.skill_backup.is_empty() { check_backup(paths, change.skill_backup)? }
+    if !change.displaced.is_empty() && change.before is .Some(old) { verify(change.displaced, old)? }
+    let current = if change.displaced.is_empty() && change.installed.is_none() { change.before } else { change.installed }
+    if current is .Some(expected) { verify(change.path, expected)? }
+    else if metadata(change.path)?.is_some() { fail Invalid { message: "${change.path} appeared during apply" } }
+}
+
+priv fn discard(path: str, expected: Identity) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    verify(path, expected)?
+    if expected.info.kind is .Dir { remove_tree(path)? }
+    else { std.os.unlink(path) ?? fail Invalid { message: "cannot remove $path" } }
+    sync_parent(path)?
+}
+
+pub fn cleanup(change: Change) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    if change.displaced.is_empty() || !change.skill_backup.is_empty() { return }
+    if change.before is .Some(old) {
+        discard(change.displaced, old)?
+        if !change.skill {
+            let dir = parent_of(change.displaced)
+            std.os.rmdir(dir) ?? fail Invalid { message: "cannot remove $dir" }
+        }
+    }
+}
+
+// Reverse only our own publication. Move it aside and check again rather
+// than unlinking whatever happens to have the destination name now.
+pub fn undo(change: Change) needs { std.sys.Fs, std.sys.Random, std.os.Libc, Security, Digest, Publish } fails { Invalid } {
+    let path = change.path
+    let temp = ""
+    if change.installed is .Some(own) {
+        verify(path, own)?
+        temp = std.path.join(parent_of(path), ".terran-rollback-${random_id()?}")
+        exclusive(path, temp)?
+        verify(temp, own) catch { Invalid { message } => {
+            exclusive(temp, path) ?? fail Invalid { message: "$message; inspect $temp and $path" }
+            fail Invalid { message }
+        } }
+    }
+    if !change.displaced.is_empty() && change.before is .Some(old) {
+        // Before publication, put back exactly what we moved, even when a
+        // different file won the race between inspection and displacement.
+        if change.installed is .Some(own) && (try verify(change.displaced, old)).is_err() {
+            if change.original is .Some(data) {
+                let invalid = Invalid { message: "cannot restore $path; inspect $temp" }
+                let dir = std.os.DirFd.open_dir_nofollow(parent_of(path)) ?? fail invalid
+                defer dir.close_quiet()
+                let leaf = ".terran-restore-${random_id()?}"
+                stage_file(dir, leaf, data.view_of(), (old.info.mode & 0o777).to_u32())?
+                exclusive(std.path.join(parent_of(path), leaf), path)?
+                discard(temp, own)?
+            }
+            fail Invalid { message: "displaced original changed during apply" }
+        }
+        exclusive(change.displaced, path)?
+        sync_parent(path)?
+        sync_parent(change.displaced)?
+        if !change.skill {
+            std.os.rmdir(parent_of(change.displaced)) ?? fail Invalid { message: "cannot clean up ${parent_of(change.displaced)}" }
+        }
+    }
+    if change.installed is .Some(own) { discard(temp, own)? }
+}
+
+pub fn rollback(changes: Vec<Change>, created: Vec<CreatedDir>) -> str
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, Security, Digest, Publish } {
+    let errors = ""
+    let preserve = Set.new<u64>()
+    for offset in 0..changes.len() {
+        let change = changes[changes.len() - 1 - offset]
+        if change.backup && preserve.contains(change.index) { continue }
+        undo(change) catch { Invalid { message } => {
+            let _ = preserve.insert(change.index)
+            errors.push("; rollback ${change.path}: $message")
+            if !change.displaced.is_empty() { errors.push("; inspect recovery at ${change.displaced}") }
+        } }
+    }
+    for offset in 0..created.len() {
+        let dir = created[created.len() - 1 - offset]
+        if (metadata(dir.path) ?? .None) is .Some(st) && same_file(st, dir.info) {
+            std.os.rmdir(dir.path) catch {
+                std.os.Errno { code } if code == std.os.ENOTEMPTY => continue,
+                std.os.Errno { .. } => errors.push("; cannot remove directory ${dir.path}"),
+            }
+        }
+    }
+    errors
+}

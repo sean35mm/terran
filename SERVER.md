@@ -20,7 +20,7 @@ If the host sleeps, say the shared view is unavailable. Local work continues.
 Use the [separate server module](ARCHITECTURE.md#the-dependency-points-from-the-server-to-the-core).
 Laravel Go handles [HTTP routes](https://github.com/laravel/go-framework/blob/v0.4.0/docs/structure.md),
 migrations and [SQLite transactions](https://github.com/laravel/go-framework/blob/v0.4.0/docs/database.md#transactions).
-The shared native Go rules decide visibility and readiness. Start with handlers
+The shared native Blood rules decide visibility and readiness. Start with handlers
 for pairing, reports and node connections. No separate services or dashboard.
 
 ## The agent gets one tool: `fleet_status`

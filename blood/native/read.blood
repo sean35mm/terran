@@ -1,0 +1,91 @@
+namespace native
+
+// Windows can supply a 128-bit file identifier. Never treat two unavailable
+// identities as a match when checking an open handle against a path.
+pub fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    if std.os.windows() { return a.file_id().is_some() && a.file_id() == b.file_id() }
+    a.dev == b.dev && a.inode == b.inode
+}
+
+pub fn trusted(st: std.sys.CStat, private: bool, label: str) -> std.sys.Stat fails { Invalid } {
+    let info = std.sys.stat_meta(st)
+    if !(info.kind is .File) { fail Invalid { message: "$label must be a regular non-symlink file" } }
+    if info.nlink != 1 { fail Invalid { message: "$label must have a single hard link" } }
+    if std.os.windows() { return info } // Check the ACL on the opened handle.
+    let uid = std.os.current_euid() ?? fail Invalid { message: "cannot inspect ownership of $label" }
+    if std.sys.stat_uid(st) != uid { fail Invalid { message: "$label must be owned by the effective user" } }
+    if private {
+        if info.mode & 0o777 != 0o600 { fail Invalid { message: "$label must be mode 0600" } }
+    } else if info.mode & 0o022 != 0 {
+        fail Invalid { message: "$label must not be group- or world-writable" }
+    }
+    info
+}
+
+// Only the initial ENOENT means absent. A disappearing receipt during the
+// read must not turn all owned items into unmanaged ones.
+pub fn read_trusted(path: str, description: str, limit: u64, private: bool) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs, std.os.Libc, Security } fails { Invalid } {
+    let label = "$description $path"
+    let first = std.os.lstat(path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        std.os.Errno { .. } => fail Invalid { message: "cannot inspect $label" },
+    }
+    let before = trusted(first, private, label)?
+    if before.len > limit { fail Invalid { message: "$path exceeds $limit bytes" } }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail Invalid { message: "cannot open $label" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() ?? fail Invalid { message: "cannot inspect $label" }
+    let opened = trusted(st, private, label)?
+    if std.os.windows() && !windows_acl(fd.borrow(), private) { fail Invalid { message: "unsafe Windows owner or ACL on $label" } }
+    if !same_file(opened, before) {
+        fail Invalid { message: "$label changed while opening" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) ?? fail Invalid { message: "cannot read $label" }
+    let last = std.os.lstat(path) ?? fail Invalid { message: "$label changed while reading" }
+    let after = trusted(last, private, label)?
+    if !same_file(after, opened) {
+        fail Invalid { message: "$label changed while reading" }
+    }
+    .Some(bytes)
+}
+
+// Compare decoded keys at every depth, including escaped spellings. Doc
+// validates the complete input and bounds nesting before we descend.
+pub fn unique_keys(node: std.json.DocNode) -> bool {
+    if node.is_object() {
+        let keys = Set.new<str>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            if !keys.insert(field.key_str()) || !unique_keys(field.value) { return false }
+        }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) {
+            if !unique_keys(item) { return false }
+        }
+    }
+    true
+}
+
+pub fn unique_json(data: [u8]) -> bool {
+    let doc = std.json.Doc.parse_bytes(data) ?? return false
+    unique_keys(doc.root())
+}
+
+pub fn setting_names(data: [u8]) -> Option<Vec<str>> {
+    let doc = std.json.Doc.parse_bytes(data) ?? return .None
+    let root = doc.root()
+    if !root.is_object() || !unique_keys(root) { return .None }
+    let keys: Vec<str> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) { keys.push(field.key_str()) }
+    .Some(keys)
+}
+
+test "settings expose names only after checking the whole document" {
+    let keys = setting_names(r#"{"a":[{"b":1}],"c":false}"#) ?? []
+    assert keys.len() == 2 && keys.contains("a") && keys.contains("c")
+    assert setting_names(r#"{"a":[{"b":1,"\u0062":2}]}"#).is_none()
+    assert setting_names("{} []").is_none() && setting_names("[]").is_none()
+}

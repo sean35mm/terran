@@ -1,0 +1,293 @@
+namespace native
+
+priv const HISTORY_LIMIT: u64 = 2 << 20
+priv const HISTORY_LOCK: str = "observations.lock"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HistoryEntry {
+    attempt: Option<Attempt> = .None
+    @std.Json(omit_empty) observation: Option<Observation> = .None
+    @std.Json(omit_empty) measured_from: str = ""
+}
+
+// Keep unselected entries opaque. An obsolete capability must not prevent a
+// refresh from forgetting a revoked binding, or contribute strings to a report.
+priv fn decode_history(data: [u8]) -> Map<str, str> fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    let doc = std.json.Doc.parse_bytes(data) ?? fail invalid
+    let root = doc.root()
+    if !root.is_object() || root.len() != 2 || ((root.get("schema_version") ?? fail invalid).as_u64() ?? 0) != 1 { fail invalid }
+    let entries = root.get("entries") ?? fail invalid
+    if !entries.is_object() { fail invalid }
+    let out = Map.new<str, str>()
+    let fields = entries.fields()
+    while fields.next(entries) is .Some(field) {
+        let key = field.key_str()
+        if out.contains(key) { fail invalid }
+        out.insert(move key, std.bytes.to_str(field.value.raw_bytes()) ?? fail invalid)
+    }
+    out
+}
+
+priv fn encode_history(entries: Map<str, str>) -> str fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    let keys = entries.keys()
+    keys.sort()
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("schema_version", 1)
+    out.key("entries")
+    out.begin_object()
+    for key in keys { out.field_raw(key, entries.get(key) ?? fail invalid) ?? fail invalid }
+    out.end_object()
+    out.end_object()
+    let pretty = std.json.format_pretty_with(out.finish(), std.json.PrettyOptions { max_output: HISTORY_LIMIT }) ?? fail invalid
+    let data = "${go_json(pretty)}\n"
+    if data.len() > HISTORY_LIMIT { fail invalid }
+    data
+}
+
+priv fn history_fields(node: std.json.DocNode, names: Vec<str>) -> bool {
+    if !node.is_object() { return false }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if field.value.is_null() || !names.contains(field.key_str()) { return false }
+    }
+    true
+}
+
+priv fn valid_measurement(o: Observation, capability: str) -> bool {
+    if capability == "configuration" {
+        let c = o.configuration ?? return false
+        // Go stores counts as signed ints on all supported targets.
+        let limit = 9223372036854775807u64
+        return o.value.is_empty() && valid_version(o.terran_version)
+            && c.held <= limit && c.drifted <= limit && c.blocked <= limit && c.tools_missing <= limit
+            && (!c.clean || (c.drifted == 0 && c.blocked == 0))
+    }
+    if o.configuration.is_some() || !o.terran_version.is_empty() { return false }
+    match capability {
+        "environment.os" => terran.valid_platform(o.value),
+        "checkout.matches" => o.value is "match" | "dirty_checkout" | "wrong_revision" | "missing_checkout",
+        "go.active" => o.value == "missing" || terran.go_release(o.value) != 0,
+        "executor.available" => o.value is "native_go" | "unavailable",
+        _ => false,
+    }
+}
+
+// Compare instants, not RFC3339Nano strings with varying fractional precision.
+// Go's four-digit years exceed the range of a single i64 nanosecond count.
+@derive(Copy)
+priv struct HistoryTime { seconds: i64, nanos: i64 }
+
+priv fn HistoryTime.after(t: HistoryTime, previous: HistoryTime) -> bool {
+    t.seconds > previous.seconds || (t.seconds == previous.seconds && t.nanos > previous.nanos)
+}
+
+priv fn history_time(at: str) -> HistoryTime fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    if at.len() < 20 || at.len() > 35 || at.byte(10) != 'T' || at.ends_with("z") || !std.text.is_ascii(at) { fail invalid }
+    let date = std.time.parse_date(at[0..10]) ?? fail invalid
+    // Anchor the clock one day past the epoch so every zone offset still
+    // leaves a nonnegative fractional part. Reject Go's zero time.
+    let clock = (std.time.parse_rfc3339("1970-01-02${at[10..at.len()]}") ?? fail invalid).ns
+    let seconds = (std.time.days_from_civil(date) - 1) * 86400 + clock / 1000000000
+    let nanos = clock % 1000000000
+    if seconds == -62135596800 && nanos == 0 { fail invalid }
+    HistoryTime { seconds, nanos }
+}
+
+priv fn decode_entry(raw: str, capability: str) -> HistoryEntry fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    let doc = std.json.Doc.parse(raw) ?? fail invalid
+    let root = doc.root()
+    if !unique_keys(root) || !history_fields(root, ["attempt", "observation", "measured_from"]) { fail invalid }
+    if !history_fields(root.get("attempt") ?? fail invalid, ["started", "at", "outcome"]) { fail invalid }
+    if root.get("observation") is .Some(obs) {
+        if !history_fields(obs, ["at", "value", "terran_version", "configuration"]) { fail invalid }
+        if obs.get("configuration") is .Some(c) && !history_fields(c, ["clean", "held", "drifted", "blocked", "tools_missing"]) { fail invalid }
+    }
+    let h = std.json.decode<HistoryEntry>(raw) ?? fail invalid
+    let attempt = h.attempt ?? fail invalid
+    let _ = history_time(attempt.started)?
+    let _ = history_time(attempt.at)?
+    if !(attempt.outcome is "observed" | "timeout" | "incompatible_peer" | "unreachable" | "unsafe_state"
+        | "operational" | "manifest_invalid" | "overlay_unavailable" | "repository_mismatch" | "receipt_invalid"
+        | "unknown" | "context_changed" | "toolchain_unverified" | "executor_unverified") { fail invalid }
+    if root.get("measured_from").is_some() { let _ = history_time(h.measured_from)? }
+    if h.observation is .Some(o) {
+        let _ = history_time(o.at)?
+        if h.measured_from.is_empty() || !valid_measurement(o, capability) { fail invalid }
+    } else if attempt.outcome == "observed" { fail invalid }
+    h
+}
+
+priv fn merge_entry(mut h: HistoryEntry, mut check: Evidence) -> bool fails { Invalid } {
+    if check.attempt.is_none() {
+        check.attempt = h.attempt.clone()
+        check.observation = h.observation.clone()
+        return false
+    }
+    let invalid = Invalid { message: "history_unavailable" }
+    let attempt = check.attempt ?? fail invalid
+    let started = history_time(attempt.started)?
+    if h.attempt is .Some(last) && !started.after(history_time(last.started)?) {
+        // A delayed success can fill the gap after a newer timeout, without
+        // replacing the timeout or a still newer successful measurement.
+        if !check.fresh || (!h.measured_from.is_empty() && !started.after(history_time(h.measured_from)?)) { return false }
+    } else { h.attempt = check.attempt.clone() }
+    if check.fresh {
+        let now = check.observation ?? fail invalid
+        check.change = "first"
+        if h.observation is .Some(previous) {
+            let old = previous.clone()
+            old.at = now.at.clone()
+            check.change = if std.json.encode(old) == std.json.encode(now) { "unchanged" } else { "changed" }
+        }
+        h.observation = check.observation.clone()
+        h.measured_from = attempt.started.clone()
+    } else if h.observation.is_some() {
+        check.change = "lost_visibility"
+        check.observation = h.observation.clone()
+    }
+    true
+}
+
+priv fn merge_history(s: Scope, q: Request, mut rows: Vec<DeviceReport>, mut entries: Map<str, str>) -> bool fails { Invalid } {
+    let changed = false
+    if q.refresh {
+        let allowed = Set.new<str>()
+        for binding in s.bindings.values_view() { let _ = allowed.insert(binding.clone()) }
+        for key in entries.keys() {
+            let end = key.find(":") ?? key.len()
+            if !allowed.contains(key[0..end]) {
+                let _ = entries.remove(key)
+                changed = true
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        let id = rows[i].id.clone()
+        if q.task is .Some(task) { id.push(":${task.project_id}") }
+        let binding = s.bindings.get(id) ?? continue
+        for j in 0..rows[i].checks.len() {
+            let capability = rows[i].checks[j].capability
+            let key = "$binding:$capability"
+            let h = if (try entries.get(key)) is .Ok(raw) { decode_entry(raw, capability)? } else { HistoryEntry {} }
+            if merge_entry(mut h, mut rows[i].checks[j])? {
+                entries.insert(move key, std.json.encode(h))
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn check_history_dir(base: str, dir: std.os.DirFd) needs { std.os.Libc, Security } fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    let st = dir.borrow().fstat() ?? fail invalid
+    let opened = std.sys.stat_meta(st).file_id() ?? fail invalid
+    let visible = std.sys.stat_meta(std.os.lstat(base) ?? fail invalid)
+    if !(visible.kind is .Dir) || visible.file_id() != .Some(opened) { fail invalid }
+    if std.os.windows() {
+        if !windows_acl(dir.borrow(), true) || !windows_directory(base, true) { fail invalid }
+    } else if std.sys.stat_uid(st) != (std.os.current_euid() ?? fail invalid) || visible.mode & 0o777 != 0o700 { fail invalid }
+}
+
+priv fn check_history_lock(dir: std.os.DirFd, fd: std.os.Fd) needs { std.os.Libc, Security } fails { Invalid } {
+    if !std.os.windows() { return }
+    let invalid = Invalid { message: "history_unavailable" }
+    let opened = trusted(fd.fstat() ?? fail invalid, true, "history lock") ?? fail invalid
+    let st = dir.fstatat(HISTORY_LOCK, std.os.AT_SYMLINK_NOFOLLOW) ?? fail invalid
+    let visible = trusted(st, true, "history lock") ?? fail invalid
+    if opened.file_id().is_none() || opened.file_id() != visible.file_id() || !windows_acl(fd.borrow(), true) { fail invalid }
+}
+
+// Share Go's directory flock on Unix. Windows locks a separate stable file,
+// never observations.json (replaced on publication) or apply's state lock.
+priv fn lock_history(dir: std.os.DirFd) -> std.os.Fd needs { std.os.Libc, Security, std.sys.Clock } fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    let flags = std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = if std.os.windows() {
+        dir.open_at_bytes(HISTORY_LOCK, flags | std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK, 0o600) ?? fail invalid
+    } else { dir.open_at_bytes(".", flags | std.os.O_RDONLY | std.os.o_directory(), 0) ?? fail invalid }
+    errdefer std.os.close_quiet(move fd)
+    check_history_lock(dir, fd)?
+    for i in 0..51 {
+        std.os.flock(fd, .ExclusiveNonBlocking) catch {
+            std.os.Errno { code } if code == std.os.EAGAIN && i < 50 => {
+                std.time.sleep(std.time.millis(2))
+                continue
+            },
+            std.os.Errno { .. } => fail invalid,
+        }
+        check_history_lock(dir, fd)?
+        return move fd
+    }
+    fail invalid
+}
+
+pub fn history(s: Scope, q: Request, mut rows: Vec<DeviceReport>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, Security, Digest } fails { Invalid } {
+    let invalid = Invalid { message: "history_unavailable" }
+    let changed = Invalid { message: "scope_changed" }
+    let base = std.path.join(s.paths.state, "terran")
+    let dir = std.os.DirFd.open_dir_nofollow(base) catch {
+        std.os.Errno { code } if code == std.os.ENOENT && !q.refresh => return,
+        std.os.Errno { .. } => fail invalid,
+    }
+    defer dir.close_quiet()
+    check_history_dir(base, dir)?
+    let lock: Option<std.os.Fd> = if q.refresh { .Some(lock_history(dir)?) } else { .None }
+    defer { if move lock is .Some(fd) { std.os.close_quiet(move fd) } }
+    if q.refresh {
+        if !current(s, q) { fail changed }
+        check_history_dir(base, dir)?
+    }
+    let path = std.path.join(base, "observations.json")
+    let previous = read_trusted(path, "observations", HISTORY_LIMIT, true) ?? fail invalid
+    let entries = if previous is .Some(data) { decode_history(data.view_of())? } else { Map.new<str, str>() }
+    if !merge_history(s, q, mut rows, mut entries)? || !q.refresh { return }
+
+    let data = encode_history(entries)?
+    let temp = ".terran-${random_id() ?? fail invalid}"
+    stage_file(dir, temp, data, 0o600) ?? fail invalid
+    errdefer { let _ = try dir.unlink_at(temp, 0) }
+    if !current(s, q) { fail changed }
+    unchanged(path, previous, HISTORY_LIMIT) ?? fail invalid
+    check_history_dir(base, dir)?
+    if lock is .Some(fd) { check_history_lock(dir, fd)? }
+    rename_private(dir, base, temp, "observations.json") ?? fail invalid
+    dir.sync() ?? fail invalid
+}
+
+test "history only exposes validated evidence from selected entries" {
+    let raw = r#"{"attempt":{"started":"2025-01-02T03:04:05Z","at":"2025-01-02T03:04:06Z","outcome":"observed"},
+        "observation":{"at":"2025-01-02T03:04:06Z","value":"linux"},"measured_from":"2025-01-02T03:04:05Z"}"#
+    let entries = decode_history(r#"{"schema_version":1,"entries":{"other":null}}"#)?
+    entries.insert("bound:environment.os", raw.clone())
+    let restored = decode_history(encode_history(entries)?)?
+    assert decode_entry(restored.get("bound:environment.os")?, "environment.os")?.observation.get()?.value == "linux"
+    assert decode_entry(raw.replace("linux", "windows"), "environment.os")?.observation.get()?.value == "windows"
+    for bad in [raw.replace("linux", "private-marker"), raw.replace("observed", "private-marker"),
+        raw.replace("2025-01-02T03:04:05Z", "0001-01-01T00:00:00Z"), raw.replace("measured_from", "other"),
+        raw.replace(r#""linux""#, r#""linux","configuration":null"#), raw.replace(r#""linux""#, r#""linux","v\u0061lue":"linux""#)] {
+        assert (try decode_entry(bad, "environment.os")) is .Err(Invalid { message: "history_unavailable" })
+    }
+}
+
+test "history merges delayed successes without replacing newer attempts" {
+    let at = "2025-01-02T03:04:06Z"
+    let h = HistoryEntry { attempt: .Some(Attempt { started: "2025-01-02T03:04:05.2Z", at: at.clone(), outcome: "timeout" }) }
+    let delayed = Evidence { capability: "environment.os", fresh: true,
+        attempt: .Some(Attempt { started: "2025-01-02T03:04:05.1Z", at: at.clone(), outcome: "observed" }),
+        observation: .Some(Observation { at: at.clone(), value: "linux" }) }
+    assert merge_entry(mut h, mut delayed)? && delayed.change == "first"
+    delayed.attempt = .Some(Attempt { started: "2025-01-02T04:04:05+01:00", at, outcome: "observed" })
+    assert !merge_entry(mut h, mut delayed)?
+    let cached = Evidence { capability: "environment.os" }
+    assert !merge_entry(mut h, mut cached)? && !cached.fresh
+    assert cached.attempt.get()?.outcome == "timeout" && cached.observation.get()?.value == "linux"
+    assert h.measured_from == "2025-01-02T03:04:05.1Z"
+}

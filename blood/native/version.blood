@@ -1,0 +1,5 @@
+namespace native
+
+pub const VERSION: str = "dev"
+pub const COMMIT: str = "unknown"
+pub const DATE: str = "unknown"
