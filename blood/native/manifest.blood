@@ -275,7 +275,7 @@ priv fn catalog_directory(path: str) needs { std.os.Libc, Security } fails { Inv
     let info = std.sys.stat_meta(st)
     if !(info.kind is .Dir) { fail Invalid { message: "$path must be a real directory" } }
     if std.os.windows() {
-        if !windows_directory(path, false) { fail Invalid { message: "unsafe Windows owner or ACL on $path" } }
+        require_windows_directory(path, false)?
         return
     }
     if std.sys.stat_uid(st) != (std.os.current_euid() ?? fail invalid) {
