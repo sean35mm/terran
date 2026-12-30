@@ -2,6 +2,11 @@
 
 All notable changes are documented here. Terran follows semantic versioning.
 
+## Unreleased
+
+- Add a native Windows x64 preview for the CLI and MCP server, with Windows profile paths, ACL checks, and a `windows` catalog platform.
+- Build both `terran` and `terran-mcp` with Blood. Existing catalogs, enrollments, receipts, and observation history stay in place. Linux binaries now require glibc and OpenSSL 3.
+
 ## 0.5.1 - 2026-12-22
 
 - Use [BOOTSTRAP.md](BOOTSTRAP.md) to set up a computer or resume where you left off. Your agent can suggest the exact release from your public catalog and group setup commands for approval.

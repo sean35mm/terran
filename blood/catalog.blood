@@ -1,0 +1,100 @@
+namespace terran
+
+@derive(std.Json)
+pub struct Declaration {
+    pub kind: str,
+    pub name: str,
+    pub platforms: Option<Vec<str>>,
+    pub targets: Vec<str> = [],
+}
+
+pub fn valid_platform(platform: str) -> bool {
+    platform is "darwin" | "linux" | "windows"
+}
+
+pub fn valid_catalog_name(name: str, tool: bool) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || !(c == '-' || (tool && (c is '.' | '_'))) { return false }
+    }
+    true
+}
+
+// The host sorts platforms. Only skill targets can need a reversal.
+pub fn declaration_order(item: Declaration, mut seen: Set<str>) -> Option<bool> {
+    if item.platforms is .Some(platforms) {
+        if platforms.is_empty() || platforms.len() > 3 { return .None }
+        let unique = Set.new<str>()
+        for platform in platforms {
+            if !valid_platform(platform) || !unique.insert(platform.clone()) { return .None }
+        }
+    }
+    // A skill may be split across declarations but cannot repeat a target.
+    // Repeated tool names are legal within one catalog, not across catalogs.
+    match item.kind {
+        "skill" => {
+            if !valid_catalog_name(item.name, false) || item.targets.is_empty() { return .None }
+            for target in item.targets {
+                if !(target is "agents" | "claude") || !seen.insert("skill ${item.name}/$target") {
+                    return .None
+                }
+            }
+            return .Some(item.targets.len() == 2 && item.targets[0] > item.targets[1])
+        },
+        "tool" => if !valid_catalog_name(item.name, true) { return .None },
+        _ => if !seen.insert("${item.kind} ${item.name}") { return .None },
+    }
+    .Some(false)
+}
+
+// Across catalogs even a disjoint set of targets for a skill conflicts.
+pub fn overlay_conflict(primary: Vec<str>, overlay_keys: Vec<str>) -> str {
+    let seen = Set.new<str>()
+    for key in primary { let _ = seen.insert(key.clone()) }
+    for key in overlay_keys {
+        if seen.contains(key) { return key.clone() }
+    }
+    ""
+}
+
+test "order skill targets, allowing split projections and repeated tool names" {
+    let data = std.json.Cursor.new(r#"[
+        {"kind":"skill","name":"sample","platforms":["windows","linux","darwin"],"targets":["claude","agents"]},
+        {"kind":"skill","name":"other","platforms":null,"targets":["claude"]},
+        {"kind":"skill","name":"other","platforms":null,"targets":["agents"]},
+        {"kind":"tool","name":"go_1.24","platforms":null},
+        {"kind":"tool","name":"go_1.24","platforms":["darwin","linux"]}
+    ]"#)
+    let seen = Set.new<str>()
+    let order: Vec<bool> = []
+    for item in data.decode<Vec<Declaration>>()? {
+        if declaration_order(item, mut seen) is .Some(reverse) { order.push(reverse) }
+    }
+    assert order.len() == 5
+    assert order[0] && !order[1] && !order[4]
+}
+
+test "reject repeated targets and invalid platform lists" {
+    let seen = Set.new<str>()
+    let item = Declaration { kind: "skill", name: "sample", targets: ["agents"], platforms: .None }
+    assert declaration_order(item, mut seen).is_some()
+    assert declaration_order(item, mut seen).is_none()
+    let tool = Declaration { kind: "tool", name: "go", platforms: .Some([]) }
+    assert declaration_order(tool, mut seen).is_none()
+    tool.platforms = .Some(["linux", "linux"])
+    assert declaration_order(tool, mut seen).is_none()
+    tool.platforms = .Some(["windows", "darwin", "windows"])
+    assert declaration_order(tool, mut seen).is_none()
+    tool.platforms = .Some(["win32"])
+    assert declaration_order(tool, mut seen).is_none()
+    tool.platforms = .Some(["windows"])
+    assert declaration_order(tool, mut seen).is_some()
+    assert !valid_catalog_name("a.b", false) && !valid_catalog_name("_tool", true)
+}
+
+test "overlay reports the first conflict in declaration order, not a duplicate within one list" {
+    assert overlay_conflict(["tool go", "skill x"], ["skill x", "tool go"]) == "skill x"
+    assert overlay_conflict(["tool go"], ["skill go", "skill go"]) == ""
+}

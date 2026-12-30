@@ -1,0 +1,173 @@
+namespace native
+
+// The public report never contains checkout paths, SSH bindings or the
+// enrollment itself. Keep it separate from both CLI and peer wire formats.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Attempt { pub started: str, pub at: str, pub outcome: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Observation {
+    pub at: str = ""
+    @std.Json(omit_empty) pub value: str = ""
+    @std.Json(omit_empty) pub configuration: Option<Configuration> = .None
+    @std.Json(omit_empty) pub terran_version: str = ""
+}
+
+@derive(std.Json)
+pub struct Evidence {
+    pub capability: str
+    @std.Json(omit_empty) pub attempt: Option<Attempt> = .None
+    @std.Json(omit_empty) pub observation: Option<Observation> = .None
+    pub fresh: bool = false
+    pub result: str = "unknown"
+    @std.Json(omit_empty) pub reason: str = ""
+    @std.Json(omit_empty) pub change: str = ""
+}
+
+@derive(std.Json)
+pub struct DeviceReport {
+    pub id: str
+    pub route: str
+    @std.Json(omit_empty) pub platform: str = ""
+    @std.Json(omit_empty) pub architecture: str = ""
+    @std.Json(omit_empty) pub terran_version: str = ""
+    pub enrollment: str = "unknown"
+    pub checks: Vec<Evidence> = []
+    @std.Json(omit_empty) pub fit: str = ""
+    @std.Json(omit_empty) pub permission: str = ""
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema_version: u64 = 1
+    observer: str = "local"
+    evaluated_at: str
+    refresh: bool
+    @std.Json(omit_empty) task: Option<Task>
+    @std.Json(omit_empty) minimum_go: str
+    @std.Json(omit_empty) requirements: Vec<Requirement>
+    devices: Vec<DeviceReport>
+    incomplete: bool = false
+    @std.Json(omit_empty) history_unavailable: Option<bool> = .None
+    @std.Json(omit_empty) placement: Option<terran.Placement> = .None
+}
+
+priv fn record(mut row: DeviceReport, capability: str, start: str, deadline: u64, move obs: Observation, reason: str)
+    needs { std.sys.Clock } {
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let why = if std.sys.Clock.now() >= deadline { "timeout" } else { reason.clone() }
+    let ok = why.is_empty()
+    let attempt = Attempt { started: start.clone(), at: at.clone(), outcome: if ok { "observed" } else { why.clone() } }
+    obs.at = at
+    row.checks.push(Evidence { capability: capability.clone(), attempt: .Some(attempt), fresh: ok,
+        observation: if ok { .Some(obs) } else { .None }, result: if ok { "observed" } else { "unknown" }, reason: why })
+}
+
+priv fn inspect_project(mut row: DeviceReport, project: Project, env: Environment, start: str, deadline: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, Security } {
+    let (checkout, tool) = local_preflight(project.checkout, project.revision, deadline, env)
+    let verified = terran.go_release(tool) != 0
+    let executor = if verified { "native_go" } else { "unavailable" }
+    let known = verified || tool == "missing"
+    record(mut row, "executor.available", start, deadline, Observation { value: executor }, if known { "" } else { "executor_unverified" })
+    record(mut row, "environment.os", start, deadline, Observation { value: "linux" }, "")
+    record(mut row, "checkout.matches", start, deadline, Observation { value: checkout.clone() },
+        if checkout is "unknown" | "context_changed" { checkout.clone() } else { "" })
+    if checkout == "match" {
+        record(mut row, "go.active", start, deadline, Observation { value: tool }, if known { "" } else { "toolchain_unverified" })
+    } else {
+        row.checks.push(Evidence { capability: "go.active", reason: "checkout_unverified" })
+    }
+}
+
+priv fn inspect_device(job: Job, i: u64, probes: terran.ProbePlan, env: Environment,
+    slots: std.sync.Semaphore, session: std.sync.Mutex<Session>) -> DeviceReport
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, Security, Digest } {
+    let s = job.selection
+    let d = s.devices[i]
+    let row = DeviceReport { id: d.id.clone(), route: d.route.clone() }
+    if d.route == "local" {
+        row.platform = host_platform()
+        row.architecture = env.arch.clone()
+        row.terran_version = VERSION
+        if s.local_error.is_empty() { row.enrollment = "enrolled" }
+        else if s.local_error == "not_enrolled" { row.enrollment = "not_enrolled" }
+    } else if d.route == "legacy" { row.platform = d.peer.platform.clone() }
+    if job.request.task.is_some() {
+        row.permission = if row.enrollment == "enrolled" { s.project.permission.clone() } else { "undetermined" }
+    }
+    let reason = probes.reasons[i].clone()
+    let acquired = false
+    defer { if acquired { slots.release(1) } }
+    if d.route == "legacy" && reason.is_empty() {
+        while std.sys.Clock.now() < job.deadline && !cancelled(session, job.number) {
+            if slots.acquire_timeout(1, std.time.millis(20)) { acquired = true; break }
+        }
+        // Never rely on a binding that may have been revoked in the queue.
+        if !acquired { reason = "not_started" }
+        else if !current(s, job.request) { reason = "scope_changed" }
+    }
+    let now = std.sys.Clock.now()
+    if now >= job.deadline || cancelled(session, job.number) { reason = "not_started" }
+    let start = std.time.format_rfc3339(std.sys.Clock.wall())
+    if !reason.is_empty() {
+        for c in probes.capabilities { row.checks.push(Evidence { capability: c.clone(), reason: reason.clone() }) }
+    } else if d.route == "legacy" {
+        let (counts, version, error) = peer_configuration(d.peer, job.deadline - now, env.path) { => cancelled(session, job.number) }
+        record(mut row, "configuration", start, job.deadline, Observation { configuration: .Some(counts), terran_version: version }, error)
+    } else if job.request.task.is_some() && std.os.linux() {
+        inspect_project(mut row, s.project, env, start, job.deadline)
+    } else if probes.capabilities[0] == "configuration" {
+        let counts = configuration(s.paths, s.enrollment, env) catch {
+            Diagnostic { code, .. } => { reason = code; Configuration {} },
+        }
+        record(mut row, "configuration", start, job.deadline, Observation { configuration: .Some(counts), terran_version: VERSION }, reason)
+    } else {
+        for c in probes.capabilities {
+            if c == "environment.os" {
+                let os = row.platform.clone()
+                record(mut row, c, start, job.deadline, Observation { value: os }, "")
+            } else { row.checks.push(Evidence { capability: c.clone(), reason: "not_started" }) }
+        }
+    }
+    row
+}
+
+pub fn collect_report(job: Job, env: Environment, slots: std.sync.Semaphore, session: std.sync.Mutex<Session>) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc, Security, Digest, std.tasks.Tasks } fails { Invalid } {
+    let s = job.selection
+    let q = job.request
+    let routes: Vec<str> = []
+    for d in s.devices { routes.push(d.route.clone()) }
+    let probes = terran.probe_plan(terran.ProbeScope { task: q.task.is_some(), requirement: !q.requirements.is_empty(),
+        refresh: q.refresh, local_error: s.local_error.clone(), permission: s.project.permission.clone(), routes })
+    let devices = std.tasks.for_n_bounded(s.devices.len(), 4) { i => inspect_device(job, i, probes, env, slots, session) }
+    let changed = Invalid { message: "scope_changed" }
+    if cancelled(session, job.number) { fail changed }
+    let unavailable: Option<bool> = .None
+    if !devices.is_empty() && s.local_error.is_empty() {
+        history(s, q, mut devices) catch {
+            Invalid { message } if message == "scope_changed" => fail changed,
+            Invalid { .. } => unavailable = .Some(true),
+        }
+    }
+    if !current(s, q) { fail changed }
+    let out = Report { evaluated_at: std.time.format_rfc3339(std.sys.Clock.wall()), refresh: q.refresh,
+        task: q.task.clone(), minimum_go: s.project.minimum_go.clone(), requirements: q.requirements.clone(),
+        devices, history_unavailable: unavailable }
+    let data = std.json.encode(out)
+    let result = terran.assessment(std.json.Cursor.new(data)) ?? fail Invalid { message: "assessment_failed" }
+    out.incomplete = result.incomplete
+    out.placement = result.placement
+    for i in 0..out.devices.len() {
+        let row = result.devices[i]
+        out.devices[i].fit = row.fit.clone()
+        for j in 0..row.checks.len() {
+            out.devices[i].checks[j].result = row.checks[j].result.clone()
+            out.devices[i].checks[j].reason = row.checks[j].reason.clone()
+        }
+    }
+    std.json.encode(out)
+}

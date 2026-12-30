@@ -1,0 +1,102 @@
+namespace native
+
+// Use OpenSSL on Linux, CommonCrypto on macOS and CNG on Windows.
+pub shareable extern service Digest {
+    fn linux(data: [u8], @ptr mut out: [u8]) -> std.ffi.MutPtr<u8> = "SHA256";
+    fn mac(@ptr data: [u8], len: u32, @ptr mut out: [u8]) -> std.ffi.MutPtr<u8> = "CC_SHA256";
+    fn open(mut algorithm: u64, @ptr name: [u16], provider: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn hash(algorithm: u64, key: u64, size: u32, @ptr data: [u8], len: u32, @ptr mut out: [u8], capacity: u32) -> i32 = "BCryptHash";
+    fn close(algorithm: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+}
+
+pub fn sha(data: [u8]) -> str needs { Digest } fails { Invalid } {
+    if data.len() > 0xffffffff { fail Invalid { message: "SHA-256 input too large" } }
+    let out = std.bytes.Bytes.zeroed(32)
+    if std.os.target() is .Windows {
+        let algorithm = 0u64
+        let name = std.sys.utf8_to_utf16_nul("SHA256")
+        let invalid = Invalid { message: "SHA-256 failed" }
+        if Digest.open(mut algorithm, name.view_of(), 0, 0) != 0 { fail invalid }
+        defer { let _ = Digest.close(algorithm, 0) }
+        if Digest.hash(algorithm, 0, 0, data, data.len().to_u32(), mut out.slice_mut(0, 32), 32) != 0 { fail invalid }
+    } else {
+        let result = if std.os.linux() { Digest.linux(data, mut out.slice_mut(0, 32)) }
+            else { Digest.mac(data, data.len().to_u32(), mut out.slice_mut(0, 32)) }
+        if result.is_null() { fail Invalid { message: "SHA-256 failed" } }
+    }
+    std.enc.hex_str(out.view_of())
+}
+
+// Settings use Go's UseNumber and SetEscapeHTML(false). Preserve numeric
+// spellings and array order; the reference decoder uses a nil slice for [].
+priv struct Member { key: str, value: str }
+
+priv fn quoted(text: str) -> str {
+    std.json.encode(text).replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+priv fn canonical(node: std.json.DocNode) -> str fails { Invalid } {
+    if node.is_object() {
+        let fields = node.fields()
+        let parts: Vec<Member> = []
+        while fields.next(node) is .Some(field) {
+            parts.push(Member { key: field.key_str(), value: canonical(field.value)? })
+        }
+        parts.sort_by { a, b => a.key.cmp(b.key) }
+        let text = "{"
+        for i in 0..parts.len() {
+            if i > 0 { text.push(",") }
+            text.push(quoted(parts[i].key))
+            text.push(":")
+            text.push(parts[i].value)
+        }
+        text.push("}")
+        return text
+    }
+    if node.is_array() {
+        if node.len() == 0 { return "null" }
+        let items = node.elems()
+        let text = "["
+        while items.next(node) is .Some(item) {
+            if text.len() > 1 { text.push(",") }
+            text.push(canonical(item)?)
+        }
+        text.push("]")
+        return text
+    }
+    if node.as_str() is .Some(s) { return quoted(s) }
+    std.bytes.to_str_ascii(node.raw_bytes()) ?? fail Invalid { message: "invalid JSON value" }
+}
+
+pub fn value_hash(raw: [u8]) -> str needs { Digest } fails { Invalid } {
+    let doc = std.json.Doc.parse_bytes(raw) ?? fail Invalid { message: "invalid receipt value" }
+    sha(canonical(doc.root())?)?
+}
+
+pub fn key_values(data: [u8], raw: bool) -> Map<str, str> fails { Invalid } {
+    let invalid = Invalid { message: "must be strict JSON" }
+    let doc = std.json.Doc.parse_bytes(data) ?? fail invalid
+    let root = doc.root()
+    if !root.is_object() { fail Invalid { message: "must be a JSON object" } }
+    if !unique_keys(root) { fail invalid }
+    let values = Map.new<str, str>()
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let value = if raw { std.bytes.to_str(field.value.raw_bytes()) ?? fail invalid } else { canonical(field.value)? }
+        values.insert(field.key_str(), value)
+    }
+    values
+}
+
+pub fn key_hashes(data: [u8]) -> Map<str, str> needs { Digest } fails { Invalid } {
+    let values = key_values(data, false)?
+    let hashes = Map.new<str, str>()
+    for i in 0..values.len() { hashes.insert(values.keys_view()[i].clone(), sha(values.values_view()[i])?) }
+    hashes
+}
+
+test "platform SHA-256" {
+    provide { Digest } {
+        assert sha("abc")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}

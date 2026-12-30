@@ -43,10 +43,10 @@ was enrolled first.
 
 The **gateway** is the network-facing part of the [Laravel Go server](ARCHITECTURE.md#clients-and-server-share-rules-never-a-writable-filesystem).
 It hosts the authoritative roster, access decisions and dated evidence.
-**Connect** is the protocol shared by that gateway and native Go clients
+**Connect** is the protocol shared by that gateway and native Blood clients
 and nodes. The server owns the fleet database. The native daemon runs as
 the managed user and never connects directly to the database. Both use the
-same Go rules. No additional broker or per-device server is required.
+same assessment rules. No additional broker or per-device server is required.
 
 | Participant | May do with an explicit grant | Does not acquire |
 | --- | --- | --- |
@@ -77,9 +77,9 @@ enrollment and receipt schemas. Never synchronize credentials through Git.
 | Installation | A device-local key identity for this OS user and installation. A node binds to one machine; an agent-only client needs no machine entry. |
 | Membership | Fleet, installation, optional machine, approved grants, revision and active or revoked state. Separate client and reporting grants. |
 | Connection | Temporary authenticated channel for one current membership and gateway generation. Reconnecting changes the channel, not the membership. |
-| Enrollment | Optional local `CommandCenterID` and explicitly associated catalog context. Use the ID for correlation only. |
+| Enrollment | Optional local `command_center_id` and explicitly associated catalog context. Use the ID for correlation only. |
 
-[Existing enrollment](internal/terran/enroll.go) preserves the Command Center ID
+[Existing enrollment](blood/native/enroll.blood) preserves the Command Center ID
 on rename and can preserve it on catalog replacement. Neither the ID nor a
 matching hostname proves possession of a Connect identity. Replacing the
 catalog context invalidates dependent checks and approvals. A new installation

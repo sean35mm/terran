@@ -1,0 +1,25 @@
+namespace native
+
+// Only these discovery inputs cross into concurrent probes. Workers never
+// read or mutate the process environment while inspecting a project.
+pub struct Environment {
+    pub path: str
+    pub mise_data_dir: str
+    pub xdg_data_home: str
+    pub goos: str
+    pub goarch: str
+    pub goroot: str
+    pub arch: str
+}
+
+pub fn environment() -> Environment needs { std.sys.Env } {
+    Environment {
+        path: (std.sys.Env.var_strict("PATH") ?? .Some(".")) ?? "",
+        mise_data_dir: std.sys.Env.var("MISE_DATA_DIR") ?? "",
+        xdg_data_home: std.sys.Env.var("XDG_DATA_HOME") ?? "",
+        goos: (std.sys.Env.var_strict("GOOS") ?? .Some("unknown")) ?? "",
+        goarch: (std.sys.Env.var_strict("GOARCH") ?? .Some("unknown")) ?? "",
+        goroot: (std.sys.Env.var_strict("GOROOT") ?? .Some(".")) ?? "",
+        arch: go_arch(),
+    }
+}

@@ -1,0 +1,393 @@
+namespace native
+
+@derive(std.Json, Copy)
+pub struct Configuration {
+    pub clean: bool = false
+    pub held: u64 = 0
+    pub drifted: u64 = 0
+    pub blocked: u64 = 0
+    pub tools_missing: u64 = 0
+}
+
+@derive(std.Json)
+priv struct DoctorCheck { name: str, status: str, message: str }
+
+@derive(std.Json)
+pub struct Doctor {
+    schema_version: u64 = 2
+    pub healthy: bool = true
+    checks: Vec<DoctorCheck> = []
+}
+
+priv fn add_check(mut result: Doctor, move name: str, move status: str, move message: str) {
+    if status == "fail" { result.healthy = false }
+    result.checks.push(DoctorCheck { name, status, message })
+}
+
+// Only count batch shims for diagnostics. Git and SSH must be native
+// executables, never shell scripts, even if PATHEXT says otherwise.
+priv fn windows_tool(dirs: Vec<str>, name: str, scripts: bool) -> Option<str> needs { std.os.Libc } {
+    if !windows_leaf(name) { return .None }
+    let names: Vec<str> = ["${name}.exe", "${name}.com"]
+    if scripts { names.push("${name}.cmd"); names.push("${name}.bat") }
+    if std.sys.win_is_native_binary_extension(name) || (scripts && std.sys.win_is_batch_extension(name)) {
+        names = [name.clone()]
+    }
+    for part in dirs {
+        if !local_path(part) { continue }
+        let base = std.path.normalize(slash_path(part))
+        let dir = std.os.DirFd.open_path_bytes(base, true) ?? continue
+        defer dir.close_quiet()
+        for leaf in names {
+            let st = dir.fstatat(leaf, 0) ?? continue
+            if std.sys.stat_meta(st).kind is .File { return .Some(std.path.join(base, leaf)) }
+        }
+    }
+    .None
+}
+
+// On Unix a relative first hit is an error, not permission to use a later
+// absolute match. Windows only searches fully qualified PATH entries.
+pub fn look_path(path: str, name: str) -> Option<str> needs { std.os.Libc } {
+    if std.os.windows() { return windows_tool(std.path.split_paths(path), name, false) }
+    if path.is_empty() { return .None }
+    for part in path.split(":") {
+        let base = if part.is_empty() { "." } else { std.path.normalize(part) }
+        let dir = std.os.DirFd.open_path_bytes(base, true) ?? continue
+        defer dir.close_quiet()
+        let st = dir.fstatat(name, 0) ?? continue
+        if std.sys.stat_meta(st).kind is .Dir || !dir.access_bytes(name, std.os.X_OK) { continue }
+        if !local_path(base) { return .None }
+        return .Some(std.path.join(base, name))
+    }
+    .None
+}
+
+priv fn tool_check(paths: Roots, env: Environment, tool: str) -> DoctorCheck needs { std.sys.Fs, std.os.Libc } {
+    let name = "tool:$tool"
+    let found = if std.os.windows() { windows_tool(std.path.split_paths(env.path), tool, true) }
+        else { look_path(env.path, tool) }
+    if found.is_some() { return DoctorCheck { name, status: "ok", message: "$tool found on PATH" } }
+    let mise = slash_path(env.mise_data_dir)
+    if !local_path(mise) {
+        let data = slash_path(env.xdg_data_home)
+        if !local_path(data) { data = std.path.join(paths.home, ".local/share") }
+        mise = std.path.join(data, "mise")
+    }
+    for dir in [std.path.join(paths.home, ".local/bin"), std.path.join(mise, "shims")] {
+        let candidate = if std.os.windows() { windows_tool([dir.clone()], tool, true) ?? continue } else {
+            let path = std.path.join(dir, tool)
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+            if !(st.kind is .File) || st.mode & 0o111 == 0 { continue }
+            path
+        }
+        return DoctorCheck { name, status: "ok", message: "$tool found at $candidate (outside this shell's PATH, as in non-interactive SSH)" }
+    }
+    DoctorCheck { name, status: "fail", message: "$tool not found on PATH; follow terran-provision tools step" }
+}
+
+priv fn projection_counts(paths: Roots, enrollment: Enrollment, catalogs: Vec<Catalog>, prior: Receipt) -> Configuration
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Diagnostic } {
+    let local = plan(terran.Command { op: "local" }, paths, catalogs, prior, enrollment.holds) catch {
+        Invalid { message } => fail Diagnostic { code: "operational", message },
+        Diagnostic { code, message, next } => fail Diagnostic { code, message, next },
+    }
+    let counts = Configuration { clean: local.clean }
+    for item in local.actions {
+        match terran.status_for(item.action) {
+            "held" => counts.held += 1,
+            "drift" => counts.drifted += 1,
+            "collision" => counts.blocked += 1,
+            _ => {},
+        }
+    }
+    counts
+}
+
+pub fn configuration(paths: Roots, enrollment: Enrollment, env: Environment) -> Configuration
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Diagnostic } {
+    let catalogs = load_catalogs(paths, enrollment)?
+    let prior = snapshot(paths, enrollment) catch {
+        Diagnostic { code, message, next } => fail Diagnostic { code, message: "load receipt: $message", next },
+    }
+    let counts = projection_counts(paths, enrollment, catalogs, prior.receipt)?
+    for catalog in catalogs {
+        for tool in catalog.tools {
+            if tool_check(paths, env, tool).status == "fail" { counts.tools_missing += 1 }
+        }
+    }
+    counts
+}
+
+priv fn state_file(mut result: Doctor, path: str, leaf: str) needs { std.os.Libc, Security } {
+    let config = leaf == "config.json"
+    let name = if config { "config_permissions" } else { "state_permissions" }
+    let st = std.os.lstat(path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT && !config => {
+            add_check(mut result, name, "warn", "$path does not exist yet")
+            return
+        },
+        std.os.Errno { .. } => { add_check(mut result, name, "fail", "cannot inspect $path"); return },
+    }
+    let _ = trusted(st, true, "$leaf $path") catch {
+        Invalid { message } => { add_check(mut result, name, "fail", message); return },
+    }
+    let label = if config { leaf } else { path }
+    if std.os.windows() {
+        if !windows_file(path, true) { return add_check(mut result, name, "fail", "$label must have a private ACL") }
+        add_check(mut result, name, "ok", "$label is a trusted private state file")
+    } else { add_check(mut result, name, "ok", "$label is a trusted mode-0600 state file") }
+}
+
+priv fn permissions(mut result: Doctor, paths: Roots) needs { std.sys.Fs, std.os.Libc, Security } {
+    let config = std.path.join(paths.config, "terran")
+    let state = std.path.join(paths.state, "terran")
+    state_file(mut result, std.path.join(config, "config.json"), "config.json")
+    for dir in [config, state.clone()] {
+        let private = if std.os.windows() { windows_directory(dir, true) } else {
+            let info = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))
+            info is .Ok(st) && st.mode & 0o077 == 0
+        }
+        if private {
+            add_check(mut result, "directory_permissions", "ok", "$dir is user-private")
+        } else { add_check(mut result, "directory_permissions", "fail", "$dir must be user-private") }
+    }
+    for leaf in ["receipt.json", "lock"] { state_file(mut result, std.path.join(state, leaf), leaf) }
+}
+
+priv fn target_checks(mut result: Doctor, specs: Vec<Target>) needs { std.sys.Fs, std.os.Libc, Security } {
+    for spec in specs {
+        if spec.kind != "skill" { continue }
+        let name = "target_${spec.id}"
+        let root = spec.path
+        try {
+            if metadata(root)?.is_none() { add_check(mut result, name, "warn", "$root does not exist yet"); continue }
+            trusted_dir(parent_of(root), "target root parent")?
+            trusted_dir(root, "target root")?
+            add_check(mut result, name, "ok", "$root is a trusted real directory")
+        } catch { Invalid { message } => add_check(mut result, name, "fail", message) }
+    }
+    let scanned = Set.new<str>()
+    for spec in specs {
+        let dir = if spec.kind is "skill" | "file" { spec.path.clone() } else { parent_of(spec.path) }
+        if !scanned.insert(dir.clone()) { continue }
+        let listing = std.sys.Fs.list(dir) ?? continue
+        let leftovers: Vec<str> = []
+        for item in listing {
+            if item.name.starts_with(".terran-tmp-") || item.name.starts_with(".terran-old-") || item.name.starts_with(".terran-quarantine-") {
+                leftovers.push(std.path.join(dir, item.name))
+            }
+        }
+        leftovers.sort()
+        for path in leftovers {
+            add_check(mut result, "interrupted_apply", "warn", "$path is left over from an interrupted apply; it is safe to inspect, and Terran does not delete it")
+        }
+    }
+}
+
+priv fn managed_check(specs: Vec<Target>, enrollment: Enrollment, entry: ReceiptEntry)
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let invalid = Invalid { message: "fixed ${entry.kind} destination is invalid" }
+    let index = specs.find_index { spec => spec.kind == entry.kind && spec.id == entry.target } ?? fail invalid
+    let path = std.path.join(specs[index].path, entry.name)
+    if path != entry.destination { fail invalid }
+    for repo in [enrollment.repository_path.clone(), enrollment.overlay_path.clone()] {
+        if !repo.is_empty() && inside_catalog(path, repo) { fail invalid }
+    }
+    check_parent(path)?
+    let data = read_trusted(path, "managed ${entry.kind}", 4 << 20, false)? ?? fail Invalid { message: "lstat $path: no such file or directory" }
+    if sha(data.view_of())? != entry.applied_hash { fail Invalid { message: "managed ${entry.kind} hash mismatch" } }
+    if entry.target == "claude-hook" && !std.os.windows() {
+        let st = metadata(path)? ?? fail invalid
+        if st.mode & 0o777 != 0o755 { fail Invalid { message: "claude-hook file $path must be mode 0755" } }
+    }
+    // decode_receipt already bound this backup to the fixed target path.
+    if entry.origin == "adopted" {
+        let backup = entry.backup
+        let st = std.os.lstat(backup) ?? fail Invalid { message: "instruction backup is missing or unsafe: lstat $backup: no such file or directory" }
+        let info = trusted(st, false, "instruction backup $backup") catch {
+            Invalid { message } => fail Invalid { message: "instruction backup is missing or unsafe: $message" },
+        }
+        if !private_backup(backup, info) {
+            if std.os.windows() { fail Invalid { message: "instruction backup must have a private ACL" } }
+            fail Invalid { message: "instruction backup must be mode 0600" }
+        }
+        let saved = read_trusted(backup, "instruction backup", 4 << 20, true)? ?? fail Invalid { message: "instruction backup hash mismatch" }
+        if sha(saved.view_of())? != entry.original_hash { fail Invalid { message: "instruction backup hash mismatch" } }
+    }
+}
+
+priv fn receipt_checks(mut result: Doctor, specs: Vec<Target>, enrollment: Enrollment, prior: Snapshot)
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } {
+    if prior.bytes.is_none() {
+        add_check(mut result, "instruction_receipt", "warn", "no instruction receipt exists yet")
+        add_check(mut result, "config_receipt", "warn", "no config receipt exists yet")
+        return
+    }
+    let held = Set.new<str>()
+    for id in enrollment.holds { let _ = held.insert(id.clone()) }
+    let rows = prior.receipt.entries.values_view()
+    let ids = prior.receipt.entries.keys_view()
+    for i in 0..rows.len() {
+        let entry = rows[i]
+        if entry.kind != "skill" || held.contains(ids[i]) { continue }
+        let name = "skill_${entry.target}/${entry.name}"
+        let path = entry.destination
+        let link = entry.strategy == "symlink"
+        let intact = if link { legacy_link(path, entry.source) } else { (skill_hash(path, false) ?? "") == entry.applied_hash }
+        if !intact { add_check(mut result, name, "fail", "managed skill $path is missing or changed") }
+        else if link { add_check(mut result, name, "warn", "$path is a legacy live symlink; terran apply converts it to a managed copy") }
+        else { add_check(mut result, name, "ok", "$path matches its applied tree hash") }
+    }
+    for kind in ["file", "instruction", "config"] {
+        let healthy = true
+        let found = false
+        for i in 0..rows.len() {
+            let entry = rows[i]
+            if entry.kind != kind { continue }
+            found = true
+            if held.contains(ids[i]) { continue }
+            let name = "${kind}_${entry.target}"
+            if !entry.name.is_empty() { name.push("/${entry.name}") }
+            managed_check(specs, enrollment, entry) catch {
+                Invalid { message } => { add_check(mut result, name, "fail", message); healthy = false; continue },
+            }
+            add_check(mut result, name, "ok", "${entry.destination} is clean")
+        }
+        if healthy && (found || kind != "file") {
+            add_check(mut result, "${kind}_receipt", "ok", "$kind receipt paths, hashes, modes, and backups are valid")
+        }
+    }
+}
+
+priv fn binary_check(mut result: Doctor, paths: Roots, env: Environment, version: str) needs { std.sys.Fs, std.os.Libc } {
+    let executable = std.os.self_path() ?? ""
+    if look_path(env.path, "terran") is .Some(path) {
+        if !executable.is_empty() {
+            let running = resolved_path(executable) ?? ""
+            if !running.is_empty() && running == (resolved_path(path) ?? "") {
+                add_check(mut result, "binary_path", "ok", "$running ($version)")
+            } else { add_check(mut result, "binary_path", "warn", "running binary differs from terran on PATH") }
+            return
+        }
+    } else {
+        let installed = std.path.join(paths.home, peer_binary(host_platform()))
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(installed))) is .Ok(_) {
+            add_check(mut result, "binary_path", "warn", "terran is installed at $installed; only this shell's PATH lacks it (non-interactive SSH often has a shorter PATH; fleet commands call that path directly)")
+            return
+        }
+        if !executable.is_empty() {
+            add_check(mut result, "binary_path", "warn", "terran runs from $executable but is not on this shell's PATH, and $installed does not exist; fleet commands call that path")
+            return
+        }
+    }
+    add_check(mut result, "binary_path", "warn", "terran is not discoverable on PATH")
+}
+
+pub fn doctor(version: str, counts: Option<Configuration>) -> Doctor needs { std.sys.Env, std.sys.Fs, std.os.Libc, Security, Digest } {
+    let result = Doctor {}
+    let platform = host_platform()
+    add_check(mut result, "platform", "ok", "$platform is supported")
+    let paths = roots() catch { Invalid { message } => { add_check(mut result, "paths", "fail", message); return result } }
+    add_check(mut result, "paths", "ok", "HOME and XDG paths are absolute")
+    let enrollment = try { enrollment_from(config_bytes(paths, "doctor")?)? } catch {
+        Diagnostic { message, .. } => { add_check(mut result, "enrollment", "fail", message); return result },
+    }
+    add_check(mut result, "enrollment", "ok", "${enrollment.repository_id} at ${enrollment.repository_path}")
+    add_check(mut result, "holds", "info", "${enrollment.holds.len()} held item(s) on this machine")
+    permissions(mut result, paths)
+    let env = environment()
+    let loaded = try load_catalogs(paths, enrollment)
+    match loaded {
+        .Err(err) => add_check(mut result, "manifest", "fail", err.message.clone()),
+        .Ok(catalogs) => {
+            let primary = catalogs[0]
+            add_check(mut result, "manifest", "ok", "${primary.version} ${primary.fingerprint}")
+            if catalogs.len() == 2 {
+                let overlay = catalogs[1]
+                add_check(mut result, "overlay", "ok", "${overlay.id} ${overlay.version} at ${overlay.repository}")
+            }
+            if version == primary.version || version.starts_with("${primary.version}-") {
+                add_check(mut result, "binary_version", "ok", "$version matches catalog ${primary.version}")
+            } else { add_check(mut result, "binary_version", "warn", "binary $version differs from catalog ${primary.version}") }
+            if counts.is_none() {
+                for catalog in catalogs {
+                    for tool in catalog.tools {
+                        let check = tool_check(paths, env, tool)
+                        add_check(mut result, check.name, check.status, check.message)
+                    }
+                }
+            }
+        },
+    }
+    let specs = targets(paths)
+    target_checks(mut result, specs)
+    let saved = try snapshot(paths, enrollment)
+    match saved {
+        .Err(err) => {
+            add_check(mut result, "instruction_receipt", "fail", err.message.clone())
+            add_check(mut result, "config_receipt", "fail", err.message.clone())
+        },
+        .Ok(prior) => receipt_checks(mut result, specs, enrollment, prior),
+    }
+    // Fleet summaries have already planned and counted missing tools. Do not
+    // let a second plan change that snapshot or treat missing tools as drift.
+    let clean = false
+    let problem = ""
+    if counts is .Some(current) { clean = current.clean }
+    else if loaded is .Err(err) { problem = err.message.clone() }
+    else if saved is .Err(err) { problem = "load receipt: ${err.message}" }
+    else if loaded is .Ok(catalogs) && saved is .Ok(prior) {
+        match (try projection_counts(paths, enrollment, catalogs, prior.receipt)) {
+            .Ok(current) => clean = current.clean,
+            .Err(err) => problem = err.message.clone(),
+        }
+    }
+    if !problem.is_empty() { add_check(mut result, "projections", "fail", problem) }
+    else if clean { add_check(mut result, "projections", "ok", "all projections are clean") }
+    else { add_check(mut result, "projections", "fail", "one or more projections are not clean") }
+    binary_check(mut result, paths, env, version)
+    result
+}
+
+test "Windows lookup counts batch shims but never selects them for a process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dirs = std.path.split_paths_in(.Windows, ".;\"${tmp.path()}\"")
+        std.sys.Fs.write_atomic(tmp.join("demo.cmd")?, "")?
+        assert windows_tool(dirs, "demo", true).is_some()
+        assert windows_tool(dirs, "demo", false).is_none()
+        std.sys.Fs.write_atomic(tmp.join("demo.exe")?, "")?
+        assert windows_tool(dirs, "demo", false).get()? == slash_path(tmp.join("demo.exe")?)
+    }
+}
+
+test "doctor checks missing tools but fleet health uses the counted projection snapshot" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, Security, Digest } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        std.sys.Env.Test.set(if std.os.windows() { "USERPROFILE" } else { "HOME" }, tmp.path())
+        let paths = roots()?
+        let repo = slash_path(tmp.join("repo")?)
+        std.os.mkdir(repo, 0o700)?
+        let manifest = std.path.join(repo, "terran.json")
+        std.sys.Fs.write_atomic(manifest, r#"{"schema_version":2,"id":"demo","version":"1","tools":[{"name":"missing"}]}"#)?
+        let enrollment = Enrollment { repository_path: repo, repository_id: "demo", command_center_id: "cc-test", display_name: "test" }
+        let config = private_dir(paths.config)?
+        defer config.close_quiet()
+        stage_file(config, "config.json", std.json.encode(enrollment), 0o600)?
+        let state = private_dir(paths.state)?
+        defer state.close_quiet()
+        let counts = configuration(paths, enrollment, environment())?
+        assert counts.clean && counts.tools_missing == 1
+        let result = doctor("1-dev", .None)
+        assert !result.healthy && result.checks.any({ c => c.name == "tool:missing" && c.status == "fail" })
+        assert result.checks.any({ c => c.name == "binary_version" && c.status == "ok" })
+        std.sys.Fs.write_atomic(std.path.join(enrollment.repository_path, "doc"), "pending")?
+        std.sys.Fs.write_atomic(manifest, r#"{"schema_version":2,"id":"demo","version":"1","tools":[{"name":"missing"}],
+            "instructions":[{"target":"claude-global","source":"doc"}]}"#)?
+        assert !configuration(paths, enrollment, environment())?.clean
+        assert doctor("1-dev", .Some(counts)).healthy
+    }
+}

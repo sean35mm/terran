@@ -1,0 +1,193 @@
+namespace native
+
+priv struct Message {
+    facts: terran.McpFacts = terran.McpFacts {}
+    id: str = "null"
+    cancel_id: str = "null"
+    args: str = "{}"
+}
+
+// Preserve signed integer precision and keep string and number IDs distinct.
+priv fn request_id(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(text) { return std.json.encode(text) }
+    if node.as_i64() is .Some(n) { return "$n" }
+    "null"
+}
+
+// Check just this layer. In particular, bad tool arguments are correlated
+// tool errors, not invalid JSON-RPC envelopes with the request ID lost.
+priv fn shape(node: std.json.DocNode, allowed: Vec<str>) -> bool {
+    if !node.is_object() { return false }
+    let seen = Set.new<str>()
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if !allowed.contains(key) || !seen.insert(key.clone()) { return false }
+        if key == "_meta" && !field.value.is_object() { return false }
+        if (key is "reason" | "name" | "protocolVersion") && !field.value.is_str() { return false }
+    }
+    true
+}
+
+priv fn decode_message(line: [u8]) -> Message {
+    let doc = std.json.Doc.parse_bytes(line) ?? return Message { facts: terran.McpFacts { parse_error: true } }
+    let root = doc.root()
+    if !shape(root, ["jsonrpc", "method", "id", "params"]) { return Message {} }
+    let rpc = root.get("jsonrpc") ?? return Message {}
+    if (rpc.as_str() ?? "") != "2.0" { return Message {} }
+    let method = (root.get("method") ?? return Message {}).as_str() ?? return Message {}
+    if method.is_empty() { return Message {} }
+    let msg = Message { facts: terran.McpFacts { method: method.clone(), notification: root.get("id").is_none() } }
+    if root.get("id") is .Some(id) {
+        msg.id = request_id(id)
+        if msg.id == "null" { return Message {} }
+    }
+    let empty = std.json.Doc.parse_bytes("{}") ?? return Message {}
+    let p = root.get("params") ?? empty.root()
+    msg.facts.params_ok = match method {
+        "initialize" => {
+            if p.get("protocolVersion") is .Some(v) { msg.facts.protocol = v.as_str() ?? "" }
+            shape(p, ["_meta", "protocolVersion", "capabilities", "clientInfo"]) &&
+                (p.get("capabilities") ?? return msg).is_object() && (p.get("clientInfo") ?? return msg).is_object()
+        },
+        "ping" | "tools/list" | "notifications/initialized" => shape(p, ["_meta"]),
+        "tools/call" => {
+            if p.get("name") is .Some(name) { msg.facts.tool = name.as_str() ?? "" }
+            if p.get("arguments") is .Some(args) {
+                msg.facts.args_ok = args.is_object()
+                msg.args = std.text.from_utf8_slice(args.raw_bytes()) ?? "null"
+            } else { msg.facts.args_ok = true }
+            shape(p, ["_meta", "name", "arguments"])
+        },
+        "notifications/cancelled" => {
+            if p.get("requestId") is .Some(id) { msg.cancel_id = request_id(id) }
+            shape(p, ["_meta", "requestId", "reason"])
+        },
+        _ => false,
+    }
+    msg
+}
+
+priv struct Call { id: str, key: str, number: u64, cancelled: bool = false }
+pub struct Session { state: str = "", active: Vec<Call> = [], sequence: u64 = 0, failed: bool = false }
+pub struct Job { pub number: u64, pub selection: Scope, pub request: Request, pub deadline: u64 }
+
+pub fn cancelled(session: std.sync.Mutex<Session>, number: u64) -> bool {
+    session.with { mut s => s.failed || !s.active.any({ call => call.number == number && !call.cancelled }) }
+}
+
+priv fn send_reply(mut s: Session, id: str, body: str) needs { std.sys.Stdio } {
+    if s.failed { return }
+    let encoded = go_json("{\"id\":$id,\"jsonrpc\":\"2.0\",$body}\n")
+    if (try std.sys.Stdio.write_out_no_sigpipe(encoded)).is_err() { s.failed = true }
+}
+
+priv fn tool_reply(text: str, error: bool) -> str {
+    let extra = if error { "\"isError\":true" } else { "\"structuredContent\":$text" }
+    "\"result\":{\"content\":[{\"text\":${std.json.encode(text)},\"type\":\"text\"}],$extra}"
+}
+
+priv fn start_call(mut s: Session, m: Message, queue: std.sync.Channel<Job>)
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let q = parse_request(m.args)?
+    let selection = resolve_scope(q)?
+    let key = "${selection.digest}:${std.json.encode(q)}"
+    if q.refresh && !selection.devices.is_empty() {
+        if s.active.find_index({ call => !call.cancelled && call.key == key }) is .Some(i) {
+            let number = s.active[i].number
+            s.active.push(Call { id: m.id.clone(), key, number })
+            return
+        }
+    }
+    s.sequence += 1
+    let job = Job { number: s.sequence, selection, request: q, deadline: std.sys.Clock.now() + 10_000_000_000 }
+    if queue.try_send(move job).is_err() { fail Invalid { message: "operational" } }
+    s.active.push(Call { id: m.id.clone(), key, number: s.sequence })
+}
+
+priv fn dispatch(mut s: Session, move m: Message, queue: std.sync.Channel<Job>)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, Security, Digest } {
+    if s.active.any({ call => call.id == m.id }) { m = Message {} }
+    m.facts.state = s.state.clone()
+    m.facts.busy = s.active.len() >= 8
+    let d = terran.route_mcp(m.facts)
+    match d.op {
+        "error" => send_reply(mut s, m.id, "\"error\":{\"code\":${d.code},\"message\":${std.json.encode(d.message)}}"),
+        "initialize" => {
+            s.state = "initialized"
+            send_reply(mut s, m.id, "\"result\":{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"${d.protocol}\",\"serverInfo\":{\"name\":\"terran-mcp\",\"version\":\"$VERSION\"}}")
+        },
+        "ready" => s.state = "ready",
+        "cancel" => {
+            if s.active.find_index({ call => call.id == m.cancel_id }) is .Some(i) { s.active[i].cancelled = true }
+        },
+        "ping" => send_reply(mut s, m.id, "\"result\":{}"),
+        "list" => {
+            let tool = FLEET_TOOL.replace("\n", "")
+            send_reply(mut s, m.id, "\"result\":{\"tools\":[$tool]}")
+        },
+        "call" => start_call(mut s, m, queue) catch {
+            Invalid { message } => send_reply(mut s, m.id, tool_reply(message, true)),
+        },
+        _ => {},
+    }
+}
+
+priv fn work(queue: std.sync.Channel<Job>, session: std.sync.Mutex<Session>, env: Environment, slots: std.sync.Semaphore)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc, Security, Digest, std.tasks.Tasks } {
+    loop {
+        let job = queue.recv() ?? return
+        let response = try { tool_reply(collect_report(job, env, slots, session)?, false) }
+            catch { Invalid { message } => tool_reply(message, true) }
+        session.with { mut s =>
+            let ids: Vec<str> = []
+            for call in s.active {
+                if call.number == job.number && !call.cancelled { ids.push(call.id.clone()) }
+            }
+            s.active.retain { call => call.number != job.number }
+            for id in ids { send_reply(mut s, id, response) }
+        }
+    }
+}
+
+priv fn receive(queue: std.sync.Channel<Job>, session: std.sync.Mutex<Session>) -> bool
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, Security, Digest } {
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf) ?? return false
+        if n == 0 && line.len() == 0 { return true }
+        for i in 0..(if n == 0 { 1u64 } else { n }) {
+            if n > 0 && buf.byte(i) != '\n' {
+                line.push_byte(buf.byte(i))
+                if line.len() >= 1 << 20 { return false }
+                continue
+            }
+            let ok = session.with { mut s =>
+                dispatch(mut s, decode_message(line.view_of()), queue)
+                !s.failed
+            }
+            if !ok { return false }
+            line.clear()
+        }
+        if n == 0 { return true }
+    }
+}
+
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc, Security, Digest, std.tasks.Tasks } {
+    let queue = std.sync.Channel.new<Job>(8)
+    let session = std.sync.Mutex.new(Session {})
+    let slots = std.sync.Semaphore.new(4)
+    let env = environment()
+    let ok = scope {
+        let workers = fork { std.tasks.for_n_unordered(8, 8) { _i => work(queue, session, env, slots) } }
+        let read = receive(queue, session)
+        queue.close()
+        std.tasks.Task.join_ok(move workers)
+        read
+    }
+    std.sync.Channel.release(move queue)
+    let result = std.sync.Mutex.into_inner(move session)
+    if ok && !result.failed { 0 } else { 1 }
+}

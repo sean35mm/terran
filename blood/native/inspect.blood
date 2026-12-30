@@ -1,0 +1,214 @@
+namespace native
+
+pub fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+pub fn metadata(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { Invalid } {
+    let st = std.os.lstat(path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        std.os.Errno { code } if code == std.os.ENOTDIR => fail Invalid { message: "lstat $path: not a directory" },
+        std.os.Errno { .. } => fail Invalid { message: "cannot inspect $path" },
+    }
+    .Some(std.sys.stat_meta(st))
+}
+
+pub fn trusted_dir(path: str, label: str) needs { std.os.Libc, Security } fails { Invalid } {
+    let st = std.os.lstat(path) ?? fail Invalid { message: "lstat $path: no such file or directory" }
+    if !(std.sys.stat_meta(st).kind is .Dir) { fail Invalid { message: "$label $path must be a real directory" } }
+    if std.os.windows() {
+        if !windows_directory(path, false) { fail Invalid { message: "unsafe Windows owner or ACL on $label $path" } }
+        return
+    }
+    let uid = std.os.current_euid() ?? fail Invalid { message: "cannot inspect ownership of $path" }
+    if std.sys.stat_uid(st) != uid { fail Invalid { message: "$label $path must be owned by the effective user" } }
+    if std.sys.stat_mode(st) & 0o022 != 0 { fail Invalid { message: "$label $path must not be group- or world-writable" } }
+}
+
+pub fn existing_parent(path: str) -> str needs { std.os.Libc } fails { Invalid } {
+    let current = parent_of(path)
+    while metadata(current)?.is_none() {
+        if current == "/" || (std.os.windows() && current.len() <= 2) { fail Invalid { message: "instruction target has no existing trusted ancestor" } }
+        current = parent_of(current)
+    }
+    current
+}
+
+// A configured root may itself be a symlink. Below it no directory may
+// redirect a projection. Leave the leaf unresolved for collision inspection.
+pub fn resolve_destination(paths: Roots, path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let root = ""
+    for base in [paths.home.clone(), paths.config.clone(), paths.codex.clone()] {
+        if base.len() > root.len() && std.path.is_under_in(.Posix, path, base) { root = base.clone() }
+    }
+    if root.is_empty() { fail Invalid { message: "destination $path is outside HOME, XDG_CONFIG_HOME, and CODEX_HOME" } }
+    windows_chain(parent_of(path))?
+    let existing = existing_parent(path)?
+    let unsafe = Invalid { message: "destination path contains a symlink" }
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(existing)) ?? fail unsafe
+    let resolved = resolved_path(existing) ?? fail unsafe
+    if std.path.is_under_in(.Posix, existing, root) && existing != root {
+        let real_root = resolved_path(root) ?? fail unsafe
+        if resolved != std.path.join(real_root, std.path.relative(root, existing)) { fail unsafe }
+    }
+    std.path.join(resolved, std.path.relative(existing, path))
+}
+
+pub fn check_parent(path: str) needs { std.os.Libc, Security } fails { Invalid } {
+    let parent = parent_of(path)
+    trusted_dir(parent_of(parent), "instruction target parent ancestor")?
+    trusted_dir(parent, "instruction target parent")?
+}
+
+pub fn quarantine(parent: str) -> Option<str> needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list(parent) ?? return .None
+    let first = ""
+    for item in listing {
+        if item.name.starts_with(".terran-quarantine-") && (first.is_empty() || item.name < first) { first = item.name.clone() }
+    }
+    if first.is_empty() { return .None }
+    let path = std.path.join(parent, first)
+    .Some("leftover Terran quarantine found at $path; an earlier apply was interrupted — inspect it before continuing")
+}
+
+priv fn blocked(owned: bool, reason: str) -> terran.Decision {
+    terran.decide(if owned { "blocked_drift" } else { "blocked_collision" }, reason)
+}
+
+pub fn legacy_link(path: str, expected: str) -> bool needs { std.sys.Fs } {
+    let link = std.sys.Fs.read_link(path) ?? return false
+    let dest = if std.path.is_abs(link) { std.path.normalize(link) } else { std.path.normalize(std.path.join(parent_of(path), link)) }
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return dest == expected,
+        std.sys.IoError { .. } => return false,
+    }
+    (std.path.resolve(dest) ?? return false) == expected
+}
+
+pub fn inspect_skill(paths: Roots, a: Action, old: ReceiptEntry, removed: bool, hash: str) -> terran.Decision
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } {
+    let owned = !old.kind.is_empty()
+    let _ = resolve_destination(paths, a.destination) catch { Invalid { message } => return blocked(owned, message) }
+    let root = parent_of(a.destination)
+    let facts = terran.Skill { owned, missing_root: false, present: false, intact: false, matches: false,
+        legacy: old.strategy == "symlink", removed, adopted: old.origin == "adopted" }
+    if !removed {
+        let info = metadata(root) catch { Invalid { message } => return blocked(false, message) }
+        if info.is_none() { facts.missing_root = true; return terran.skill_action(facts) }
+        if info is .Some(st) && !(st.kind is .Dir) { return blocked(false, "target root is not a real directory") }
+    }
+    trusted_dir(parent_of(root), "target root parent") catch { Invalid { message } => return blocked(removed, message) }
+    trusted_dir(root, "target root") catch { Invalid { message } => return blocked(removed, message) }
+    let info = metadata(a.destination) catch { Invalid { message } => return blocked(owned, message) }
+    facts.present = info.is_some()
+    if info is .Some(st) {
+        if st.kind is .Dir {
+            let current = skill_hash(a.destination, false) ?? ""
+            facts.intact = owned && !facts.legacy && current == old.applied_hash
+            facts.matches = !removed && !current.is_empty() && current == hash
+        } else if facts.legacy && st.kind is .Symlink {
+            facts.intact = legacy_link(a.destination, old.source)
+        }
+    }
+    terran.skill_action(facts)
+}
+
+pub fn inspect_file(paths: Roots, a: Action, old: ReceiptEntry, removed: bool, hash: str) -> terran.Decision
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } {
+    let path = a.destination
+    let owned = !old.kind.is_empty()
+    if owned && old.destination != path { return blocked(true, "CODEX_HOME changed") }
+    let _ = resolve_destination(paths, path) catch { Invalid { message } => return blocked(owned, message) }
+    let parent = parent_of(path)
+    if quarantine(parent) is .Some(reason) { return blocked(false, reason) }
+    let facts = terran.FileFacts { owned, present: false, missing_parent: false, reuse_backup: false, intact: false,
+        matches: false, source_changed: hash != old.source_hash, removed, created: old.origin == "created" }
+    if !removed && (metadata(parent) ?? return blocked(false, "cannot inspect $parent")).is_none() {
+        if owned { return blocked(true, "receipt-owned instruction parent is missing") }
+        let existing = existing_parent(path) catch { Invalid { message } => return blocked(false, message) }
+        trusted_dir(existing, "instruction target ancestor") catch { Invalid { message } => return blocked(false, message) }
+        facts.missing_parent = true
+        return terran.file_action(facts)
+    }
+    check_parent(path) catch { Invalid { message } => return blocked(owned, message) }
+    let label = if owned { "managed instruction" } else { "instruction destination" }
+    let data = read_trusted(path, label, 4 << 20, false) catch {
+        Invalid { message } => {
+            if owned { return blocked(true, "receipt-owned instruction is missing or unsafe: $message") }
+            return blocked(false, message)
+        },
+    }
+    if data is .Some(bytes) {
+        facts.present = true
+        let current = sha(bytes.view_of()) ?? return blocked(owned, "cannot hash $path")
+        facts.intact = owned && current == old.applied_hash
+        facts.matches = !removed && current == hash
+    } else if owned {
+        return blocked(true, "receipt-owned instruction is missing or unsafe: lstat $path: no such file or directory")
+    }
+    if (facts.intact || facts.matches) && a.target == "claude-hook" {
+        let info = std.sys.Fs.lstat(path) ?? return blocked(owned, "cannot inspect $path")
+        if info.mode & 0o777 != 0o755 { return blocked(owned, "claude-hook file $path must be mode 0755") }
+    }
+    if removed && facts.intact && !facts.created {
+        let backup = read_trusted(old.backup, "instruction backup", 4 << 20, true) catch {
+            Invalid { message } => return blocked(true, "instruction backup is missing or unsafe: $message"),
+        } ?? return blocked(true, "instruction backup is missing or unsafe: lstat ${old.backup}: no such file or directory")
+        if (sha(backup.view_of()) ?? "") != old.original_hash { return blocked(true, "instruction backup hash mismatch") }
+    } else if !owned && facts.matches {
+        let leaf = if a.kind == "file" { "file/${a.target}/${a.name}" } else { a.target.clone() }
+        let backup = std.path.join(paths.state, "terran/backups/$leaf/original")
+        let saved = read_trusted(backup, "unreferenced instruction backup", 4 << 20, true) catch {
+            Invalid { message } => return blocked(false, "instruction adoption backup already exists and is unsafe: $message"),
+        }
+        if saved is .Some(bytes) {
+            if (sha(bytes.view_of()) ?? "") != hash {
+                return blocked(false, "unreferenced backup differs from the exact active file; possible interrupted replacement requires manual recovery")
+            }
+            facts.reuse_backup = true
+        }
+    }
+    terran.file_action(facts)
+}
+
+// Sorted actions keep every key for a target together. Only retain hashes,
+// and never read the file until the first key that isn't held or excluded.
+pub struct Settings {
+    pub target: str = ""
+    pub hash: str = ""
+    pub values: Map<str, str> = Map.new<str, str>()
+    pub missing_parent: bool = false
+    pub exists: bool = false
+    pub problem: str = ""
+    pub collision: str = ""
+}
+
+priv fn read_settings(paths: Roots, path: str, mut file: Settings) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let _ = resolve_destination(paths, path)?
+    let parent = parent_of(path)
+    if metadata(parent)?.is_none() {
+        trusted_dir(existing_parent(path)?, "instruction target ancestor")?
+        file.missing_parent = true
+        return
+    }
+    if quarantine(parent) is .Some(message) { fail Invalid { message } }
+    check_parent(path)?
+    if metadata(path)? is .Some(st) && st.kind is .Symlink { fail Invalid { message: "settings file $path is a symlink" } }
+    let bytes = read_trusted(path, "settings file", 4 << 20, false)? ?? return
+    file.exists = true
+    file.hash = sha(bytes.view_of())?
+    file.values = key_hashes(bytes.view_of()) catch { Invalid { message } => fail Invalid { message: "settings file $message" } }
+}
+
+pub fn inspect_key(paths: Roots, a: Action, old: ReceiptEntry, removed: bool, hash: str, mut file: Settings) -> terran.Decision
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } {
+    if file.target != a.target {
+        file = Settings { target: a.target.clone() }
+        read_settings(paths, a.destination, mut file) catch { Invalid { message } => file.problem = message }
+    }
+    if !file.problem.is_empty() { return blocked(false, file.problem) }
+    let current = file.values.get(a.name) ?? ""
+    let present = !current.is_empty()
+    terran.key_action(terran.Key { owned: !old.kind.is_empty(), present, intact: present && current == old.applied_hash,
+        matches: !removed && current == hash, removed, created: old.origin == "created",
+        restore: removed && old.origin == "adopted" && old.original_hash != old.applied_hash,
+        missing_parent: file.missing_parent, missing_file: !file.exists })
+}

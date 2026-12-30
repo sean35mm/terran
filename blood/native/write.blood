@@ -1,0 +1,184 @@
+namespace native
+
+pub fn random_id() -> str needs { std.sys.Random } fails { Invalid } {
+    let bytes = std.sys.Random.bytes(16) ?? fail Invalid { message: "cannot generate a random id" }
+    "cc-${std.enc.hex_str(bytes.view_of())}"
+}
+
+// Create missing XDG ancestors privately. Existing roots may be symlinks,
+// but Terran's own directory must be real and owned by the effective user.
+pub fn private_dir(base: str) -> std.os.DirFd needs { std.os.Libc, Security } fails { Invalid } {
+    let path = std.path.join(base, "terran")
+    let invalid = Invalid { message: "cannot open private state directory $path" }
+    let missing: Vec<str> = []
+    let current = path.clone()
+    loop {
+        let exists = try std.os.lstat(current)
+        if exists is .Ok(_) { break }
+        if exists is .Err(e) && e.code != std.os.ENOENT { fail invalid }
+        missing.push(current.clone())
+        current = std.path.parent(current) ?? fail invalid
+    }
+    missing.reverse()
+    for dir in missing {
+        std.os.mkdir(dir, 0o700) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => continue,
+            std.os.Errno { .. } => fail invalid,
+        }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(path) ?? fail invalid
+    errdefer dir.close_quiet()
+    if std.os.windows() {
+        if !windows_acl(dir.borrow(), true) { fail Invalid { message: "unsafe Windows owner or ACL on $path" } }
+        return move dir
+    }
+    let st = dir.borrow().fstat() ?? fail invalid
+    if std.sys.stat_uid(st) != (std.os.current_euid() ?? fail invalid) {
+        fail Invalid { message: "private state directory $path must be owned by the effective user" }
+    }
+    if std.sys.stat_mode(st) & 0o022 != 0 {
+        fail Invalid { message: "private state directory $path must not be group- or world-writable" }
+    }
+    std.os.fchmod(dir.raw_fd(), 0o700) ?? fail invalid
+    move dir
+}
+
+priv fn check_dir(base: str, dir: std.os.DirFd) needs { std.os.Libc, Security } fails { Invalid } {
+    let invalid = Invalid { message: "private state directory changed" }
+    let opened = std.sys.stat_meta(dir.borrow().fstat() ?? fail invalid)
+    let current = std.sys.stat_meta(std.os.lstat(std.path.join(base, "terran")) ?? fail invalid)
+    if !same_file(opened, current) { fail invalid }
+    if std.os.windows() {
+        if !windows_acl(dir.borrow(), true) { fail invalid }
+    } else if current.mode & 0o777 != 0o700 { fail invalid }
+}
+
+// Check the public path as well as the open descriptors. The directory
+// containing the lock can itself be moved while this process waits.
+priv fn check_lock(state: std.os.DirFd, base: str, fd: std.os.Fd) needs { std.os.Libc, Security } fails { Invalid } {
+    check_dir(base, state)?
+    let invalid = Invalid { message: "cannot verify state lock" }
+    let opened = trusted(fd.fstat() ?? fail invalid, true, "state lock")?
+    if std.os.windows() && !windows_acl(fd.borrow(), true) { fail invalid }
+    let st = state.fstatat("lock", std.os.AT_SYMLINK_NOFOLLOW) ?? fail invalid
+    let current = trusted(st, true, "state lock")?
+    if !same_file(opened, current) { fail invalid }
+}
+
+// Go's withLock uses flock, not a POSIX byte-range lock.
+pub fn lock_state(state: std.os.DirFd, base: str) -> std.os.Fd needs { std.os.Libc, Security } fails { Invalid } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = state.open_at_bytes("lock", flags, 0o600) ?? fail Invalid { message: "open state lock without following links failed" }
+    errdefer std.os.close_quiet(move fd)
+    check_lock(state, base, fd)?
+    std.os.flock(fd, .Exclusive) ?? fail Invalid { message: "cannot acquire state lock" }
+    check_lock(state, base, fd)?
+    move fd
+}
+
+// A failed close is still a failed stage. Never publish a partially written file.
+pub fn stage_file(dir: std.os.DirFd, temp: str, data: [u8], mode: u32) needs { std.os.Libc, Security } fails { Invalid } {
+    let invalid = Invalid { message: "cannot stage $temp" }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(temp, flags, 0o600) ?? fail invalid
+    errdefer { let _ = try dir.unlink_at(temp, 0) }
+    try {
+        defer std.os.close(move fd)?
+        if std.os.windows() {
+            if !windows_acl(fd.borrow(), mode == 0o600) { fail std.os.Errno { code: std.os.EACCES } }
+        } else { std.os.fchmod(fd.borrow().raw_fd(), mode)? }
+        std.os.write_all(fd, data)?
+        std.os.sync(fd)?
+    } catch { std.os.Errno { .. } => fail invalid }
+}
+
+pub fn unchanged(path: str, previous: Option<std.bytes.Bytes>, limit: u64) needs { std.sys.Fs, std.os.Libc, Security } fails { Invalid } {
+    let current = read_trusted(path, "private state", limit, true)?
+    let changed = Invalid { message: "$path changed before publication" }
+    if previous is .Some(old) {
+        let bytes = current ?? fail changed
+        if !std.bytes.eq(old.view_of(), bytes.view_of()) { fail changed }
+    } else if current.is_some() { fail changed }
+}
+
+// Windows implements atomic rename by path, not renameat. Recheck the
+// private parent and the staged leaf against the open directory before it.
+pub fn rename_private(dir: std.os.DirFd, base: str, from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.windows() { dir.rename_at_bytes(from, dir, to)?; return }
+    let invalid = std.os.Errno { code: std.os.EACCES }
+    let opened = std.sys.stat_meta(dir.borrow().fstat()?).file_id() ?? fail invalid
+    let staged = std.sys.stat_meta(dir.fstatat(from, std.os.AT_SYMLINK_NOFOLLOW)?).file_id() ?? fail invalid
+    let source = std.path.join(base, from)
+    if std.sys.stat_meta(std.os.lstat(base)?).file_id() != .Some(opened)
+        || std.sys.stat_meta(std.os.lstat(source)?).file_id() != .Some(staged) { fail invalid }
+    std.os.rename(source, std.path.join(base, to))?
+}
+
+// Return a durability warning only after proving that the rename committed.
+// A failure after rename must never trigger rollback under a new receipt.
+pub fn publish_receipt(paths: Roots, state: std.os.DirFd, lock: std.os.Fd, data: str, previous: Option<std.bytes.Bytes>) -> str
+    needs { std.sys.Fs, std.os.Libc, Security, std.sys.Random } fails { Invalid, Diagnostic } {
+    if data.len() > 4 << 20 { fail Invalid { message: "receipt exceeds 4194304 bytes" } }
+    let temp = ".terran-${random_id()?}"
+    stage_file(state, temp, data, 0o600)?
+    errdefer { let _ = try state.unlink_at(temp, 0) }
+    let path = std.path.join(paths.state, "terran/receipt.json")
+    unchanged(path, previous, 4 << 20)?
+    check_lock(state, paths.state, lock)?
+    rename_private(state, parent_of(path), temp, "receipt.json") ?? fail Invalid { message: "cannot publish receipt" }
+    if (try state.sync()).is_ok() { return "" }
+    if (read_trusted(path, "installed receipt", 4 << 20, true) ?? .None) is .Some(bytes) && std.bytes.eq(bytes.view_of(), data) {
+        return "receipt committed but directory durability sync failed"
+    }
+    fail Diagnostic { code: "partial_apply", message: "cannot verify installed receipt after rename; recovery files retained",
+        next: "inspect the receipt and destinations before running apply again" }
+}
+
+pub fn write_enrollment(paths: Roots, state: std.os.DirFd, lock: std.os.Fd, enrollment: Enrollment,
+    previous: Option<std.bytes.Bytes>, retire: Option<std.bytes.Bytes>)
+    needs { std.sys.Fs, std.os.Libc, Security, std.sys.Random } fails { Invalid } {
+    let data = "${go_json(std.json.encode_pretty(enrollment))}\n"
+    if data.len() > 1 << 20 { fail Invalid { message: "enrollment exceeds 1048576 bytes" } }
+    let dir = private_dir(paths.config)?
+    defer dir.close_quiet()
+    let id = random_id()?
+    let temp = ".terran-$id"
+    let invalid = Invalid { message: "cannot write private enrollment config" }
+    stage_file(dir, temp, data, 0o600)?
+    errdefer { let _ = try dir.unlink_at(temp, 0) }
+    let path = std.path.join(paths.config, "terran/config.json")
+    unchanged(path, previous, 1 << 20)?
+    check_dir(paths.config, dir)?
+    check_lock(state, paths.state, lock)?
+
+    // Only a validated empty receipt may be retired on primary replacement.
+    // Keep it recoverable until config.json has crossed the rename boundary.
+    let retired = "receipt.json.retiring-$id"
+    if retire is .Some(old) {
+        let receipt = std.path.join(paths.state, "terran/receipt.json")
+        let bytes = read_trusted(receipt, "receipt", 4 << 20, true)? ?? fail invalid
+        if !std.bytes.eq(old.view_of(), bytes.view_of()) { fail Invalid { message: "receipt changed before replacement" } }
+        rename_private(state, parent_of(receipt), "receipt.json", retired) ?? fail Invalid { message: "cannot retire empty receipt" }
+    }
+    try {
+        if retire.is_some() { state.sync()? }
+        rename_private(dir, parent_of(path), temp, "config.json")?
+    } catch {
+        std.os.Errno { .. } => {
+            if retire.is_some() {
+                rename_private(state, std.path.join(paths.state, "terran"), retired, "receipt.json") ?? fail Invalid { message: "cannot restore empty receipt from $retired" }
+                state.sync() ?? fail Invalid { message: "cannot sync restored empty receipt" }
+            }
+            fail invalid
+        },
+    }
+    // A directory sync error after rename does not undo a committed write.
+    if (try dir.sync()) is .Err(_) {
+        let installed = read_trusted(path, "installed enrollment config", 1 << 20, true)? ?? fail invalid
+        if !std.bytes.eq(installed.view_of(), data) { fail invalid }
+    }
+    if retire.is_some() {
+        state.unlink_at(retired, 0) ?? fail Invalid { message: "cannot remove retired empty receipt" }
+        state.sync() ?? fail Invalid { message: "cannot sync retired empty receipt removal" }
+    }
+}

@@ -1,0 +1,351 @@
+namespace native
+
+priv const SKILL_ENTRIES: u64 = 2000
+priv const SKILL_BYTES: u64 = 32 << 20
+
+// Push children in reverse order for WalkDir's lexical, depth-first order.
+// Keep one extra path to distinguish an exact fit from a truncated walk.
+priv fn children(path: str, relative: str, before: std.sys.Stat, mut pending: std.VecDeque<str>)
+    needs { std.os.Libc } fails { Invalid } {
+    let invalid = Invalid { message: "cannot read directory $path" }
+    let dir = std.os.DirFd.open_dir_nofollow(path) ?? fail invalid
+    defer dir.close_quiet()
+    let opened = std.sys.stat_meta(dir.borrow().fstat() ?? fail invalid)
+    if !same_file(before, opened) || before.mode != opened.mode { fail invalid }
+    let names: Vec<str> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while (cursor.next(dir, mut buf, 32768) ?? fail invalid) is .Some(entry) {
+        let name = buf.to_str_range(entry.name_off, entry.name_off + entry.name_len) ?? fail invalid
+        if name is "." | ".." { continue }
+        if std.os.windows() && !windows_leaf(name) { fail invalid }
+        names.push(name)
+    }
+    names.sort()
+    if names.len() > SKILL_ENTRIES + 1 { names.truncate(SKILL_ENTRIES + 1) }
+    names.reverse()
+    for name in names {
+        pending.push_back(if relative == "." { name.clone() } else { "$relative/$name" })
+        if pending.len() > SKILL_ENTRIES + 1 { let _ = pending.pop_front() }
+    }
+}
+
+priv struct SkillLine {
+    path: str,
+    line: str,
+    executable: bool = false,
+    data: Option<std.bytes.Bytes> = .None,
+}
+
+pub fn skill_hash(root: str, public_read: bool) -> str needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let lines: Vec<SkillLine> = []
+    read_skill(root, public_read, false, mut lines)?
+}
+
+// Only staging retains the bounded file contents. Write precisely the bytes
+// that produced the expected hash, without reopening any source files.
+priv fn read_skill(root: str, public_read: bool, retain: bool, mut lines: Vec<SkillLine>) -> str
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let budget = SKILL_BYTES
+    let pending = std.VecDeque.new<str>()
+    pending.push_back(".")
+    while pending.pop_back() is .Some(relative) {
+        if lines.len() >= SKILL_ENTRIES { fail Invalid { message: "skill $root has more than $SKILL_ENTRIES entries" } }
+        let path = if relative == "." { root } else { std.path.join(root, relative) }
+        let st = std.os.lstat(path) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => fail Invalid { message: "lstat $path: no such file or directory" },
+            std.os.Errno { .. } => fail Invalid { message: "cannot inspect $path" },
+        }
+        let info = std.sys.stat_meta(st)
+        let dir = info.kind is .Dir
+        if relative == "." && !dir { fail Invalid { message: "skill directory $path must be a real directory" } }
+        let want = if dir { 0o005u16 } else { 0o004u16 }
+        if public_read && info.mode & want != want { fail Invalid { message: "skill entry $path must be world-readable" } }
+        if dir {
+            trusted_dir(path, "skill directory")?
+            children(path, relative, info, mut pending)?
+            if relative != "." { lines.push(SkillLine { path: relative.clone(), line: "dir\x00$relative\x000755\x00\n" }) }
+        } else if info.kind is .File {
+            let data = read_trusted(path, "skill file", budget, false)? ?? fail Invalid { message: "cannot read skill file $path" }
+            let after = std.sys.Fs.lstat(path) ?? fail Invalid { message: "cannot inspect $path" }
+            if !same_file(after, info) || after.mode != info.mode {
+                fail Invalid { message: "skill file $path changed while reading" }
+            }
+            budget -= data.len()
+            let executable = info.mode & 0o111 != 0
+            let mode = if executable { "0755" } else { "0644" }
+            let hash = sha(data.view_of())?
+            lines.push(SkillLine { path: relative.clone(), line: "file\x00$relative\x00$mode\x00$hash\n", executable,
+                data: if retain { .Some(move data) } else { .None } })
+        } else { fail Invalid { message: "skill entry $path must be a regular file or directory" } }
+    }
+    // Full path order differs from WalkDir order, e.g. a.b precedes a/b.
+    lines.sort_by { a, b => a.path.cmp(b.path) }
+    let tree = ""
+    for entry in lines { tree.push(entry.line) }
+    sha(tree)?
+}
+
+// Open one component at a time: O_NOFOLLOW protects only the final name.
+priv fn staged_dir(root: std.os.DirFd, relative: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = root.open_dir_at_nofollow(".")?
+    errdefer dir.close_quiet()
+    for part in std.text.split_views(relative, "/") {
+        if part.is_empty() { continue }
+        let next = dir.open_dir_at_nofollow(part)?
+        dir.close_quiet()
+        dir = move next
+    }
+    move dir
+}
+
+priv fn write_skill(root: std.os.DirFd, mut lines: Vec<SkillLine>) needs { std.os.Libc, Security } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    // Sorted paths put parents before their children. Keep directories
+    // private until their contents have been written and synced.
+    for entry in lines {
+        let dir = staged_dir(root, std.path.parent(entry.path) ?? "")?
+        defer dir.close_quiet()
+        let leaf = std.path.file_name(entry.path) ?? fail std.os.Errno { code: std.os.EINVAL }
+        if entry.data is .Some(data) {
+            let fd = dir.open_at_bytes(leaf, flags, 0o600)?
+            defer std.os.close(move fd)?
+            if std.os.windows() {
+                if !windows_acl(fd.borrow(), false) { fail std.os.Errno { code: std.os.EACCES } }
+            } else { std.os.fchmod(fd.borrow().raw_fd(), if entry.executable { 0o755 } else { 0o644 })? }
+            std.os.write_all(fd, data.view_of())?
+            std.os.sync(fd)?
+        } else { dir.mkdir_at_bytes(leaf, 0o700)? }
+    }
+    lines.reverse()
+    for entry in lines {
+        if entry.data.is_some() { continue }
+        let dir = staged_dir(root, entry.path)?
+        defer dir.close_quiet()
+        if !std.os.windows() { std.os.fchmod(dir.raw_fd(), 0o755)? }
+        dir.sync()?
+    }
+    if !std.os.windows() { std.os.fchmod(root.raw_fd(), 0o755)? }
+    root.sync()?
+}
+
+priv fn same_leaf(parent: std.os.DirFd, leaf: str, before: std.sys.Stat) -> bool needs { std.os.Libc } {
+    let current = std.sys.stat_meta(parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) ?? return false)
+    same_file(current, before)
+}
+
+// The caller supplies an absent random sibling under an already checked
+// parent. A failed mkdir must never trigger removal of an existing entry.
+pub fn stage_skill(source: str, stage: str, expected: str) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let lines: Vec<SkillLine> = []
+    if read_skill(source, true, true, mut lines)? != expected {
+        fail Invalid { message: "$source changed since it was planned: tree hash differs" }
+    }
+    let invalid = Invalid { message: "cannot stage skill copy at $stage" }
+    let parent = std.os.DirFd.open_dir_nofollow(std.path.parent(stage) ?? fail invalid) ?? fail invalid
+    defer parent.close_quiet()
+    let leaf = std.path.file_name(stage) ?? fail invalid
+    parent.mkdir_at_bytes(leaf, 0o700) ?? fail invalid
+    let created = parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => {
+            parent.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? fail invalid
+            fail invalid
+        },
+    }
+    let before = std.sys.stat_meta(created)
+    if !(before.kind is .Dir) { fail invalid }
+    errdefer {
+        if same_leaf(parent, leaf, before) { let _ = try parent.remove_tree_at_bytes(leaf) }
+    }
+    let root = parent.open_dir_at_nofollow(leaf) ?? fail invalid
+    defer root.close_quiet()
+    let opened = std.sys.stat_meta(root.borrow().fstat() ?? fail invalid)
+    if !same_file(opened, before) { fail invalid }
+    write_skill(root, mut lines) ?? fail invalid
+    if skill_hash(stage, true)? != expected || !same_leaf(parent, leaf, before) {
+        fail Invalid { message: "skill copy verification failed for $stage" }
+    }
+}
+
+// Only for a previously checked, displaced tree or a legacy skill link.
+// The descriptor-relative recursive remover never follows nested symlinks.
+pub fn remove_tree(path: str) needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let invalid = Invalid { message: "cannot remove displaced skill $path" }
+    let leaf = std.path.file_name(path) ?? fail invalid
+    if leaf is "." | ".." { fail invalid }
+    let before = std.sys.Fs.lstat(path) ?? fail invalid
+    let parent = std.os.DirFd.open_dir_nofollow(std.path.parent(path) ?? fail invalid) ?? fail invalid
+    defer parent.close_quiet()
+    if !same_leaf(parent, leaf, before) { fail invalid }
+    if before.kind is .Symlink { parent.unlink_at(leaf, 0) ?? fail invalid }
+    else if before.kind is .Dir { parent.remove_tree_at_bytes(leaf) ?? fail invalid }
+    else { fail invalid }
+}
+
+// Go's os.FileMode.String uses a type prefix followed by nine permission
+// characters; special bits are not folded into the executable characters.
+priv fn mode_string(mode: u16) -> str {
+    let kind = mode & 0o170000
+    let out = match kind {
+        0o040000 => "d",
+        0o120000 => "L",
+        0o060000 | 0o020000 => "D",
+        0o010000 => "p",
+        0o140000 => "S",
+        _ => "",
+    }
+    if mode & 0o4000 != 0 { out.push("u") }
+    if mode & 0o2000 != 0 { out.push("g") }
+    if kind == 0o020000 { out.push("c") }
+    if mode & 0o1000 != 0 { out.push("t") }
+    if out.is_empty() { out.push("-") }
+    for i in 0..9 {
+        if mode & (0o400u16 >> i.to_u16()) != 0 { out.push_scalar("rwxrwxrwx".byte(i).to_u32()) }
+        else { out.push("-") }
+    }
+    out
+}
+
+// Collision listings use Go %q, not JSON string escaping. Blood has no
+// equivalent of Go's Unicode IsPrint. For non-ASCII punctuation and marks,
+// accept known printable ranges and refuse uncertain spellings rather than
+// returning a digest for a different listing.
+priv fn collision_quote(value: str) -> str fails { Invalid } {
+    let out = "\""
+    for c in value.chars() {
+        match c {
+            7 => out.push("\\a"),
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            11 => out.push("\\v"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ if c < 32 || c == 127 => out.push("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}"),
+            _ if c < 127 => out.push_scalar(c),
+            _ if c <= 160 || c == 173 || std.text.is_whitespace(c) || std.text.is_term_hazard(c)
+                || (c >= 0x200b && c <= 0x200f) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+                || (c >= 0xe000 && c <= 0xf8ff) || (c >= 0xfdd0 && c <= 0xfdef) || (c >= 0xfffe && c <= 0xffff) => {
+                out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+            },
+            _ if c >= 0xf0000 => out.push("\\U${std.text.fmt_hex_u64(c.to_u64(), 8)}"),
+            _ if c <= 0x377 || std.text.is_alphanumeric(c) || (c >= 0x2010 && c <= 0x205e)
+                || (c >= 0x2100 && c <= 0x218b) || (c >= 0x2190 && c <= 0x2426)
+                || (c >= 0x2460 && c <= 0x2b73) || (c >= 0x3001 && c <= 0x303f)
+                || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xff01 && c <= 0xff60)
+                || (c >= 0x1f300 && c <= 0x1f6d7) || (c >= 0x1f900 && c <= 0x1fa53) => out.push_scalar(c),
+            _ => fail Invalid { message: "cannot quote collision path or link target" },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+// Collision files need not be trusted, but a swap to a FIFO or link must
+// neither block the planner nor bind the plan to another file's contents.
+priv fn collision_file(path: str, before: std.sys.Stat) -> str needs { std.sys.Fs, std.os.Libc, Digest } fails { Invalid } {
+    let invalid = Invalid { message: "cannot read collision file $path" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail invalid
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.stat_meta(fd.fstat() ?? fail invalid)
+    if !(opened.kind is .File) || !same_file(opened, before) || opened.len != before.len {
+        fail invalid
+    }
+    // Bound the one-shot platform digest even for a top-level collision.
+    if opened.len > SKILL_BYTES {
+        fail Invalid { message: "collision file $path exceeds the native planner's 32 MiB limit" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, opened.len) ?? fail invalid
+    if bytes.len() != opened.len { fail invalid }
+    sha(bytes.view_of())?
+}
+
+pub fn content_hash(path: str) -> str needs { std.sys.Fs, std.os.Libc, Digest } fails { Invalid } {
+    let first = std.os.lstat(path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return sha("error: lstat $path: no such file or directory")?,
+        std.os.Errno { code } if code == std.os.ENOTDIR => return sha("error: lstat $path: not a directory")?,
+        std.os.Errno { .. } => fail Invalid { message: "cannot inspect $path" },
+    }
+    let root = std.sys.stat_meta(first)
+    if root.kind is .File { return collision_file(path, root)? }
+    if root.kind is .Symlink {
+        let target = std.sys.Fs.read_link(path) ?? fail Invalid { message: "cannot read link $path" }
+        return sha("link $target")?
+    }
+    if !(root.kind is .Dir) { return sha("mode ${mode_string(std.sys.stat_mode(first))}")? }
+
+    let pending = std.VecDeque.new<str>()
+    children(path, ".", root, mut pending)?
+    let listing = "\".\" ${mode_string(std.sys.stat_mode(first))} \"\"\n"
+    let budget = SKILL_BYTES
+    let count = 1u64
+    while pending.pop_back() is .Some(relative) {
+        if count == SKILL_ENTRIES { listing.push("truncated\n"); break }
+        count += 1
+        let current = std.path.join(path, relative)
+        let st = std.os.lstat(current) ?? fail Invalid { message: "cannot inspect $current" }
+        let info = std.sys.stat_meta(st)
+        let content = ""
+        if info.kind is .Dir {
+            children(current, relative, info, mut pending)?
+        } else if info.kind is .Symlink {
+            content = std.sys.Fs.read_link(current) ?? fail Invalid { message: "cannot read link $current" }
+        } else if info.kind is .File {
+            if info.len > budget { content = "size ${info.len}" }
+            else {
+                budget -= info.len
+                content = collision_file(current, info)?
+            }
+        }
+        listing.push("${collision_quote(relative)?} ${mode_string(std.sys.stat_mode(st))} ${collision_quote(content)?}\n")
+    }
+    sha(listing)?
+}
+
+test "collision listings use Go file modes and quoted control bytes" {
+    assert mode_string(0o104755) == "urwxr-xr-x"
+    assert mode_string(0o041775) == "dtrwxrwxr-x"
+    assert mode_string(0o020600) == "Dcrw-------"
+    assert mode_string(0o010644) == "prw-r--r--"
+    assert collision_quote("a\x07\n\x7f\u{200d}é")? == "\"a\\a\\n\\x7f\\u200dé\""
+}
+
+test "skill staging verifies the plan, normalizes modes and never removes an existing sibling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Security, Digest } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let source = tmp.join("source")?
+        let stage = tmp.join("stage")?
+        for path in [source.clone(), "$source/scripts", "$source/scripts/empty"] {
+            std.os.mkdir(path, 0o700)?
+            let dir = std.os.DirFd.open_dir_nofollow(path)?
+            defer dir.close_quiet()
+            std.os.fchmod(dir.raw_fd(), 0o705)?
+        }
+        for name in ["SKILL.md", "scripts/run"] {
+            let fd = std.os.open("$source/$name", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+            defer std.os.close(move fd)?
+            std.os.fchmod(fd.borrow().raw_fd(), if name == "SKILL.md" { 0o444 } else { 0o704 })?
+            std.os.write_all(fd, "content\x00$name")?
+        }
+        let expected = skill_hash(source, true)?
+        assert (try stage_skill(source, stage, sha("")?)) is .Err(_)
+        assert !std.sys.Fs.exists(stage)?
+        stage_skill(source, stage, expected)?
+        assert (try stage_skill(source, stage, expected)) is .Err(_)
+        assert skill_hash(stage, true)? == expected
+        assert std.sys.Fs.lstat("$stage/SKILL.md")?.mode & 0o777 == 0o644
+        for path in [stage.clone(), "$stage/scripts", "$stage/scripts/empty", "$stage/scripts/run"] {
+            assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o755
+        }
+        std.os.symlink(source, "$stage/scripts/link")?
+        remove_tree(stage)?
+        assert !std.sys.Fs.exists(stage)?
+        std.os.symlink(source, stage)?
+        remove_tree(stage)?
+        assert !std.sys.Fs.exists(stage)?
+        assert skill_hash(source, true)? == expected
+    }
+}

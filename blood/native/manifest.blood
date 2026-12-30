@@ -1,0 +1,468 @@
+namespace native
+
+pub struct Catalog {
+    pub id: str,
+    pub version: str,
+    pub repository: str,
+    pub fingerprint: str,
+    pub settings_hashes: Map<str, str> = Map.new<str, str>(),
+    pub keys: Vec<str> = [],
+    pub items: Vec<Desired> = [],
+    pub tools: Vec<str> = [],
+}
+
+// Serialization only: the field order and omissions are part of the Go
+// fingerprint. Decode each section explicitly so it cannot supply fields
+// from a different kind or schema version.
+@derive(std.Json)
+priv struct ManifestRow {
+    @std.Json(omit_empty) skill: str = "",
+    @std.Json(omit_empty) target: str = "",
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(omit_empty) source: str = "",
+    @std.Json(omit_empty) targets: Vec<str> = [],
+    @std.Json(omit_empty) platforms: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    schema_version: u64 = 2,
+    id: str = "",
+    version: str = "",
+    projections: Option<Vec<ManifestRow>> = .None,
+    @std.Json(omit_empty) instructions: Vec<ManifestRow> = [],
+    @std.Json(omit_empty) configs: Vec<ManifestRow> = [],
+    @std.Json(omit_empty) files: Vec<ManifestRow> = [],
+    @std.Json(omit_empty) json_keys: Vec<ManifestRow> = [],
+    @std.Json(omit_empty) tools: Vec<ManifestRow> = [],
+}
+
+priv fn clean_source(path: str) -> bool {
+    if std.os.windows() {
+        for part in path.split("/") { if !windows_leaf(part) { return false } }
+    }
+    !path.is_empty() && !(path is "." | "..") && !path.starts_with("../")
+        && !std.path.is_abs(path) && std.path.is_normalized(path) && std.bytes.find_byte_opt(path, 0).is_none()
+}
+
+priv fn manifest_rows(section: std.json.Cursor, kind: str, schema: u64, specs: Vec<Target>) -> Vec<ManifestRow> fails { Invalid } {
+    let rows = section
+    let result: Vec<ManifestRow> = []
+    let seen = Set.new<str>()
+    let invalid = Invalid { message: "invalid $kind declaration" }
+    while (rows.next_elem() ?? fail invalid) is .Some(row) {
+        let fields = row
+        let item = ManifestRow {}
+        let platforms: Option<Vec<str>> = .None
+        while (fields.next_field() ?? fail invalid) is .Some(field) {
+            let value = field.value
+            match (field.key_str() ?? fail invalid) {
+                "skill" if kind == "skill" => item.skill = value.as_str() ?? fail invalid,
+                "targets" if kind == "skill" => item.targets = value.decode<Vec<str>>() ?? fail invalid,
+                "name" if kind is "file" | "tool" => item.name = value.as_str() ?? fail invalid,
+                "source" if kind != "tool" => item.source = value.as_str() ?? fail invalid,
+                "target" if !(kind is "skill" | "tool") => item.target = value.as_str() ?? fail invalid,
+                "platforms" if schema == 2 => platforms = value.decode<Option<Vec<str>>>() ?? fail invalid,
+                _ => fail invalid,
+            }
+        }
+        if kind != "tool" && !clean_source(item.source) {
+            fail Invalid { message: "source for $kind must be a clean relative path" }
+        }
+        if !(kind is "skill" | "tool") {
+            let index = specs.find_index { spec => spec.kind == kind && spec.id == item.target } ?? fail invalid
+            if kind == "file" && !valid_name(specs[index], item.name) { fail invalid }
+        }
+        let name = match kind {
+            "skill" => item.skill.clone(),
+            "tool" => item.name.clone(),
+            "file" => "${item.target}/${item.name}",
+            _ => item.target.clone(),
+        }
+        let declaration = terran.Declaration { kind: kind.clone(), name, platforms, targets: item.targets.clone() }
+        let reverse = terran.declaration_order(declaration, mut seen) ?? fail invalid
+        item.platforms = declaration.platforms ?? []
+        if std.os.windows() && kind == "skill" && !windows_leaf(item.skill) { fail invalid }
+        item.platforms.sort()
+        if reverse { item.targets.reverse() }
+        result.push(item)
+    }
+    if kind is "skill" | "tool" {
+        let count = result.len()
+        order_declarations(mut result, 0, count, 64 - count.leading_zeros())
+    } else {
+        // Target + name is unique for all other sections.
+        result.sort_by { a, b => if a.target == b.target { a.name.cmp(b.name) } else { a.target.cmp(b.target) } }
+    }
+    result
+}
+
+// A repeated tool or split skill can compare equal but carry different
+// platforms or targets. Go 1.24's sort.Slice changes the order of these
+// ties for sections longer than 12, changing the reviewed digest. Neither
+// Blood sort has that permutation. Match Go's pdqsort decisions here only.
+priv fn before(a: ManifestRow, b: ManifestRow) -> bool {
+    if a.skill != b.skill { return a.skill < b.skill }
+    if a.name != b.name { return a.name < b.name }
+    a.source < b.source
+}
+
+priv fn median(rows: Vec<ManifestRow>, a: u64, b: u64, c: u64, mut inversions: u64) -> u64 {
+    let reversed = before(rows[b], rows[a])
+    if reversed { inversions += 1 }
+    let low = if reversed { b } else { a }
+    let high = if reversed { a } else { b }
+    if !before(rows[c], rows[high]) { return high }
+    inversions += 1
+    if !before(rows[c], rows[low]) { return c }
+    inversions += 1
+    low
+}
+
+// Repair adjacent inversions without changing ties. For a large section
+// Go tries at most five repairs before partitioning it instead.
+priv fn repair_order(mut rows: Vec<ManifestRow>, start: u64, end: u64) -> bool {
+    let size = end - start
+    let i = start + 1
+    let repairs = 0u64
+    while size <= 12 || repairs < 5 {
+        while i < end && !before(rows[i], rows[i - 1]) { i += 1 }
+        if i >= end { return true }
+        if size > 12 && size < 50 { return false }
+        let left = i
+        while left > start && before(rows[left], rows[left - 1]) {
+            rows.swap(left, left - 1)
+            left -= 1
+        }
+        if size > 12 {
+            let right = i
+            while right + 1 < end && before(rows[right + 1], rows[right]) {
+                rows.swap(right, right + 1)
+                right += 1
+            }
+        }
+        repairs += 1
+    }
+    false
+}
+
+// Heap fallback after repeated skewed partitions, with left-biased ties.
+priv fn heap_order(mut rows: Vec<ManifestRow>, start: u64, end: u64) {
+    let count = end - start
+    let build = count / 2
+    while count > 1 {
+        if build > 0 { build -= 1 } else {
+            count -= 1
+            rows.swap(start, start + count)
+        }
+        let root = build
+        while 2 * root + 1 < count {
+            let child = 2 * root + 1
+            if child + 1 < count && before(rows[start + child], rows[start + child + 1]) { child += 1 }
+            if !before(rows[start + root], rows[start + child]) { break }
+            rows.swap(start + root, start + child)
+            root = child
+        }
+    }
+}
+
+priv fn order_declarations(mut rows: Vec<ManifestRow>, start: u64, end: u64, limit: u64) {
+    let lo = start
+    let hi = end
+    let budget = limit
+    let skewed = false
+    let ordered = true
+    while hi - lo > 12 {
+        if budget == 0 { heap_order(mut rows, lo, hi); return }
+        let size = hi - lo
+        let quarter = size / 4
+        if skewed {
+            // Go's deterministic xorshift64 shuffle at the midpoint.
+            let mask = (1u64 << (64 - size.leading_zeros())) - 1
+            let seed = size
+            for i in 0..3 {
+                seed = seed ^ (seed << 13)
+                seed = seed ^ (seed >> 7)
+                seed = seed ^ (seed << 17)
+                rows.swap(lo + quarter * 2 - 1 + i, lo + (seed & mask) % size)
+            }
+            budget -= 1
+        }
+        let inversions = 0u64
+        let sample: Vec<u64> = []
+        for i in 1..4 {
+            let at = lo + i * quarter
+            sample.push(if size < 50 { at } else { median(rows, at - 1, at, at + 1, mut inversions) })
+        }
+        let pivot = median(rows, sample[0], sample[1], sample[2], mut inversions)
+        if inversions == 12 {
+            for i in 0..size / 2 { rows.swap(lo + i, hi - 1 - i) }
+            pivot = hi - 1 - (pivot - lo)
+            inversions = 0
+        }
+        if !skewed && ordered && inversions == 0 && repair_order(mut rows, lo, hi) { return }
+
+        // When the preceding partition ends at this pivot, group the
+        // remaining equals together instead of moving just one forward.
+        let equals = lo > 0 && !before(rows[lo - 1], rows[pivot])
+        rows.swap(lo, pivot)
+        let left = lo + 1
+        let right = hi - 1
+        let untouched = true
+        while left <= right {
+            let on_left = if equals { !before(rows[lo], rows[left]) } else { before(rows[left], rows[lo]) }
+            if on_left { left += 1; continue }
+            let on_right = if equals { before(rows[lo], rows[right]) } else { !before(rows[right], rows[lo]) }
+            if on_right { right -= 1; continue }
+            rows.swap(left, right)
+            untouched = false
+            left += 1
+            right -= 1
+        }
+        if equals { lo = left; continue }
+        rows.swap(lo, right)
+        ordered = untouched
+        if right - lo < hi - right {
+            skewed = right - lo < size / 8
+            order_declarations(mut rows, lo, right, budget)
+            lo = left
+        } else {
+            skewed = hi - right < size / 8
+            order_declarations(mut rows, left, hi, budget)
+            hi = right
+        }
+    }
+    let _ = repair_order(mut rows, lo, hi)
+}
+
+priv fn decode_manifest(data: [u8], specs: Vec<Target>) -> Manifest fails { Invalid } {
+    let invalid = Invalid { message: "invalid manifest JSON" }
+    if !unique_json(data) { fail invalid }
+    let fields = std.json.Cursor.new(data)
+    let schema = fields.u64_or("schema_version", 0) ?? fail invalid
+    if !(schema is 1 | 2) { fail Invalid { message: "invalid manifest schema_version" } }
+    let manifest = Manifest {}
+    while (fields.next_field() ?? fail invalid) is .Some(field) {
+        let key = field.key_str() ?? fail invalid
+        let rows = field.value
+        match key {
+            "schema_version" => continue,
+            "id" => { manifest.id = rows.as_str() ?? fail invalid; continue },
+            "version" => { manifest.version = rows.as_str() ?? fail invalid; continue },
+            "projections" | "instructions" | "configs" => {},
+            "files" | "json_keys" | "tools" if schema == 2 => {},
+            _ => fail invalid,
+        }
+        if (rows.kind() ?? fail invalid) is .Null { continue }
+        match key {
+            "projections" => manifest.projections = .Some(manifest_rows(rows, "skill", schema, specs)?),
+            "instructions" => manifest.instructions = manifest_rows(rows, "instruction", schema, specs)?,
+            "configs" => manifest.configs = manifest_rows(rows, "config", schema, specs)?,
+            "files" => manifest.files = manifest_rows(rows, "file", schema, specs)?,
+            "json_keys" => manifest.json_keys = manifest_rows(rows, "json-keys", schema, specs)?,
+            "tools" => manifest.tools = manifest_rows(rows, "tool", schema, specs)?,
+            _ => fail invalid,
+        }
+    }
+    if !terran.valid_catalog_name(manifest.id, false) { fail Invalid { message: "invalid repository id" } }
+    if manifest.version.is_empty() { fail Invalid { message: "manifest version is required" } }
+    manifest
+}
+
+priv fn catalog_directory(path: str) needs { std.os.Libc, Security } fails { Invalid } {
+    let invalid = Invalid { message: "cannot inspect directory $path" }
+    let st = std.os.lstat(path) ?? fail invalid
+    let info = std.sys.stat_meta(st)
+    if !(info.kind is .Dir) { fail Invalid { message: "$path must be a real directory" } }
+    if std.os.windows() {
+        require_windows_directory(path, false)?
+        return
+    }
+    if std.sys.stat_uid(st) != (std.os.current_euid() ?? fail invalid) {
+        fail Invalid { message: "$path must be owned by the effective user" }
+    }
+    if info.mode & 0o022 != 0 { fail Invalid { message: "$path must not be group- or world-writable" } }
+}
+
+// Only a skill may name a symlink to another directory inside the catalog.
+// Check every directory on the canonical path, not just the source leaf.
+priv fn catalog_source(repo: str, relative: str, skill: bool) -> str needs { std.sys.Fs, std.os.Libc, Security } fails { Invalid } {
+    let path = std.path.join(repo, relative)
+    let invalid = Invalid { message: "source $relative is missing or escapes repository" }
+    let source = resolved_path(path) ?? fail invalid
+    if (!skill && source != path) || (source != repo && !std.path.is_under_in(.Posix, source, repo)) { fail invalid }
+    let dir = if skill { source.clone() } else { std.path.parent(source) ?? fail invalid }
+    while dir != repo {
+        catalog_directory(dir)?
+        dir = std.path.parent(dir) ?? fail invalid
+    }
+    source
+}
+
+// std.text.trim only handles ASCII; Go's strings.TrimSpace uses Unicode.
+priv fn trim_frontmatter(text: str) -> view str {
+    let start = 0u64
+    let end = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let ch = std.text.decode_char_bounded(text, at, text.len())
+        if !std.text.is_whitespace(ch.c) {
+            if end == 0 { start = at }
+            end = at + ch.len
+        }
+        at += ch.len
+    }
+    text[start..end]
+}
+
+// Match bufio.Scanner's line limit. Ignore everything after the first
+// frontmatter name, including arbitrary non-UTF-8 body bytes.
+priv fn frontmatter_matches(data: [u8], skill: str) -> bool {
+    let start = 0u64
+    while start < data.len {
+        let end = std.bytes.find_byte(data, start, data.len, '\n')
+        if end - start >= 65536 { return false }
+        let raw = std.text.from_utf8_lossy(data[start..end])
+        let line = trim_frontmatter(raw)
+        if start == 0 {
+            if line != "---" { return false }
+        } else if line == "---" { return false }
+        else if line.starts_with("name:") {
+            let name = trim_frontmatter(line[5..])
+            return std.text.trim_bytes(name) { byte => byte is '"' | '\'' } == skill
+        }
+        start = end + 1
+    }
+    false
+}
+
+priv fn load_skills(mut catalog: Catalog, rows: Vec<ManifestRow>) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    // Split projections sort together; reuse the tree hash only when both
+    // declarations resolve to the same source.
+    let previous = ""
+    let previous_source = ""
+    let hash = ""
+    for row in rows {
+        let source = catalog_source(catalog.repository, row.source, true)?
+        if previous == row.skill {
+            if previous_source != source { fail Invalid { message: "skill ${row.skill} has multiple sources" } }
+        } else {
+            let path = std.path.join(source, "SKILL.md")
+            let md = read_trusted(path, "SKILL.md", 32 << 20, false)? ?? fail Invalid { message: "missing $path" }
+            if !frontmatter_matches(md.view_of(), row.skill) {
+                fail Invalid { message: "invalid SKILL.md frontmatter for ${row.skill}" }
+            }
+            hash = skill_hash(source, true)?
+            previous = row.skill.clone()
+            previous_source = source.clone()
+        }
+        catalog.keys.push("skill ${row.skill}")
+        for target in row.targets {
+            catalog.items.push(Desired { kind: "skill", target: target.clone(), name: row.skill.clone(),
+                source: source.clone(), hash: hash.clone(), platforms: row.platforms.clone() })
+        }
+    }
+}
+
+priv fn load_files(mut catalog: Catalog, kind: str, rows: Vec<ManifestRow>)
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    for row in rows {
+        let source = catalog_source(catalog.repository, row.source, false)?
+        let data = read_trusted(source, "$kind source", 1 << 20, false)? ?? fail Invalid { message: "missing $source" }
+        if kind is "config" | "json-keys" {
+            validate_config(row.target, data.view_of()) catch {
+                Invalid { message } => fail Invalid { message: "source for ${row.target}: $message" },
+            }
+        }
+        let key = if kind == "file" { "file ${row.target}/${row.name}" } else { "$kind target ${row.target}" }
+        catalog.keys.push(key)
+        if kind == "json-keys" {
+            catalog.settings_hashes.insert(row.target.clone(), sha(data.view_of())?)
+            let hashes = key_hashes(data.view_of())?
+            let names = hashes.keys()
+            names.sort()
+            if names.is_empty() {
+                // Even an empty object reserves the settings destination.
+                catalog.items.push(Desired { kind: "json-keys", target: row.target.clone(), source, hash: "", platforms: row.platforms.clone() })
+                continue
+            }
+            for name in names {
+                let hash = hashes.get(name) ?? fail Invalid { message: "invalid settings key for ${row.target}" }
+                catalog.items.push(Desired { kind: "json-keys", target: row.target.clone(), name: name.clone(),
+                    source: source.clone(), hash, platforms: row.platforms.clone() })
+            }
+        } else {
+            catalog.items.push(Desired { kind: kind.clone(), target: row.target.clone(), name: row.name.clone(),
+                source, hash: sha(data.view_of())?, platforms: row.platforms.clone() })
+        }
+    }
+}
+
+pub fn load_catalog(path: str, roots: Roots) -> Catalog needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    if !local_path(path) {
+        fail Invalid { message: "repository path must be absolute" }
+    }
+    let normalized = std.path.normalize(slash_path(path))
+    windows_chain(normalized)?
+    let repository = resolved_path(normalized) ?? fail Invalid { message: "cannot resolve repository" }
+    if !local_path(repository) { fail Invalid { message: "invalid resolved repository" } }
+    catalog_directory(repository)?
+    let file = std.path.join(repository, "terran.json")
+    let data = read_trusted(file, "manifest", 1 << 20, false)? ?? fail Invalid { message: "missing $file" }
+    let manifest = decode_manifest(data.view_of(), targets(roots))?
+    let fingerprint = sha(go_json(std.json.encode(manifest)))?
+    let catalog = Catalog { id: manifest.id, version: manifest.version, repository, fingerprint }
+    if manifest.projections is .Some(rows) { load_skills(mut catalog, rows)? }
+    load_files(mut catalog, "instruction", manifest.instructions)?
+    load_files(mut catalog, "config", manifest.configs)?
+    load_files(mut catalog, "json-keys", manifest.json_keys)?
+    load_files(mut catalog, "file", manifest.files)?
+    // Every declaration reserves its name, even when this host skips the check.
+    let platform = host_platform()
+    for tool in manifest.tools {
+        catalog.keys.push("tool ${tool.name}")
+        if tool.platforms.is_empty() || tool.platforms.contains(platform) { catalog.tools.push(tool.name.clone()) }
+    }
+    catalog
+}
+
+test "manifest fingerprint input preserves null versus empty projections and upgrades v1" {
+    let specs = targets(Roots { home: "/home", config: "/config", state: "/state", codex: "/codex" })
+    let v1 = r#"{"schema_version":1,"version":"1","id":"demo","configs":[]}"#
+    let v2 = r#"{"schema_version":2,"id":"demo","version":"1","projections":null}"#
+    assert std.json.encode(decode_manifest(v1, specs)?) == v2
+    let empty = v2.replace("null", "[]")
+    assert std.json.encode(decode_manifest(empty, specs)?) == empty
+    let input = r#"{"schema_version":2,"id":"demo","version":"1","projections":[
+        {"skill":"demo","source":"s","targets":["claude","agents"],"platforms":["linux","darwin"]}]}"#
+    let normalized = r#"[{"skill":"demo","source":"s","targets":["agents","claude"],"platforms":["darwin","linux"]}]"#
+    assert std.json.encode(decode_manifest(input, specs)?) == v2.replace("null", normalized)
+    assert (try decode_manifest(input.replace(":2", ":1"), specs)) is .Err(_)
+}
+
+test "manifest order preserves Go sort.Slice fingerprint ties" {
+    let rows: Vec<ManifestRow> = []
+    for name in ["a", "b", "c", "a", "b", "c", "a", "b", "c", "a", "b", "c", "a"] {
+        rows.push(ManifestRow { name: name.clone() })
+    }
+    rows[0].platforms = ["linux"]
+    order_declarations(mut rows, 0, 13, 4)
+    assert rows[2].platforms.contains("linux")
+}
+
+test "manifest rejects duplicate keys, wrong sections, unsafe paths and invalid platforms" {
+    let specs = targets(Roots { home: "/home", config: "/config", state: "/state", codex: "/codex" })
+    let manifest = r#"{"schema_version":2,"id":"demo","version":"1","instructions":[{"target":"codex-global","source":"doc"}]}"#
+    for extra in [r#""name":"x""#, r#""platforms":[]"#, r#""\u0073ource":"x""#, r#""destination":"x""#] {
+        assert (try decode_manifest(manifest.replace("{\"target", "{$extra,\"target"), specs)) is .Err(_)
+    }
+    assert (try decode_manifest(manifest.replace("instructions", "tools").replace(":2", ":1"), specs)) is .Err(_)
+    for path in ["", ".", "..", "../x", "a/../x", "/x", "a//x", "x/", "./x"] { assert !clean_source(path) }
+}
+
+test "frontmatter stops at the first name or closing delimiter" {
+    assert frontmatter_matches("---\r\n  name: 'example' \r\n---\n", "example")
+    assert frontmatter_matches("\u{2000}---\nname:\u{2001}example\u{a0}", "example")
+    assert !frontmatter_matches("---\n---\nname: example", "example")
+    assert !frontmatter_matches("---\nname: other\nname: example", "example")
+}

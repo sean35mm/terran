@@ -1,0 +1,251 @@
+namespace native
+
+pub struct Desired {
+    pub kind: str
+    pub target: str
+    pub name: str = ""
+    pub source: str
+    pub hash: str
+    pub platforms: Vec<str> = []
+}
+
+pub fn load_catalogs(paths: Roots, enrollment: Enrollment) -> Vec<Catalog>
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Diagnostic } {
+    let primary = load_catalog(enrollment.repository_path, paths) catch {
+        Invalid { message } => fail Diagnostic { code: "manifest_invalid", message },
+    }
+    // New enrollments supply paths only. Existing enrollments pin identities
+    // and the overlay's canonical location as well.
+    let enrolling = enrollment.repository_id.is_empty()
+    if !enrolling && primary.id != enrollment.repository_id {
+        fail Diagnostic { code: "repository_mismatch", message: "enrolled repository id changed" }
+    }
+    for item in primary.items {
+        if item.target is "ssh-config" | "ssh-authorized-keys" {
+            fail Diagnostic { code: "manifest_invalid", message: "config target ${item.target} is allowed only in a private overlay catalog" }
+        }
+    }
+    if enrollment.overlay_path.is_empty() { return [primary] }
+    let next = "clone the private catalog to ${enrollment.overlay_path} or re-enroll"
+    let overlay = load_catalog(enrollment.overlay_path, paths) catch {
+        Invalid { message } if enrolling => fail Diagnostic { code: "manifest_invalid", message },
+        Invalid { message } => fail Diagnostic { code: "overlay_unavailable", message: "overlay catalog unavailable: $message", next },
+    }
+    if !enrolling && (overlay.id != enrollment.overlay_id || overlay.repository != enrollment.overlay_path) {
+        fail Diagnostic { code: "overlay_unavailable", message: "overlay catalog unavailable: enrolled overlay id or path changed", next }
+    }
+    if overlay.id == primary.id {
+        fail Diagnostic { code: "manifest_invalid", message: "overlay catalog id \"${overlay.id}\" must differ from the primary catalog id" }
+    }
+    let conflict = terran.overlay_conflict(primary.keys, overlay.keys)
+    if !conflict.is_empty() {
+        fail Diagnostic { code: "manifest_invalid", message: "$conflict is declared by both catalogs ${primary.id} and ${overlay.id}" }
+    }
+    [primary, overlay]
+}
+
+// Field order and the distinction between [] (digest) and null (empty
+// output) are part of the contract with apply --expect.
+@derive(std.Json)
+pub struct Action {
+    pub id: str
+    pub kind: str
+    pub action: str = ""
+    pub catalog: str
+    @std.Json(omit_empty) pub skill: str = ""
+    pub target: str
+    @std.Json(omit_empty) pub name: str = ""
+    pub source: str
+    pub destination: str
+    @std.Json(omit_empty) pub reason: str = ""
+}
+
+// Only the public result is serializable. Apply also needs the exact content
+// inspected under the lock, including the whole settings file per target.
+pub struct Plan {
+    pub clean: bool = true
+    pub digest: str = ""
+    pub fingerprint: str = ""
+    pub actions: Vec<Action> = []
+    pub desired: Map<str, str> = Map.new<str, str>()
+    pub collisions: Map<str, str> = Map.new<str, str>()
+    pub files: Map<str, str> = Map.new<str, str>()
+}
+
+@derive(std.Json)
+priv struct PlanResult { schema_version: u64 = 2, clean: bool, digest: str, actions: Option<Vec<Action>> }
+
+@derive(std.Json)
+pub struct StatusItem {
+    pub id: str
+    pub kind: str
+    @std.Json(omit_empty) pub skill: str = ""
+    pub target: str
+    @std.Json(omit_empty) pub name: str = ""
+    pub status: str
+    pub source: str
+    pub destination: str
+    @std.Json(omit_empty) pub detail: str = ""
+}
+
+@derive(std.Json)
+pub struct Status { pub schema_version: u64, pub clean: bool, pub items: Option<Vec<StatusItem>> }
+
+pub fn plan_output(op: str, move result: Plan) -> Output {
+    let clean = result.clean
+    let actions = result.actions
+    if op != "local" {
+        let blocked = actions.any { a => a.action is "blocked_drift" | "blocked_collision" }
+        let output = PlanResult { clean, digest: result.digest, actions: if actions.is_empty() { .None } else { .Some(actions) } }
+        return Output { json: std.json.encode(output), code: if blocked { 3 } else { 0 } }
+    }
+    let items: Vec<StatusItem> = []
+    for a in actions {
+        items.push(StatusItem { id: a.id.clone(), kind: a.kind.clone(), skill: a.skill.clone(), target: a.target.clone(),
+            name: a.name.clone(), status: terran.status_for(a.action), source: a.source.clone(),
+            destination: a.destination.clone(), detail: a.reason.clone() })
+    }
+    let status = Status { schema_version: 2, clean, items: if items.is_empty() { .None } else { .Some(items) } }
+    Output { json: std.json.encode(status), code: if clean { 0 } else { 1 } }
+}
+
+priv fn candidate(spec: Target, name: str, catalog: str, source: str) -> Action {
+    let id = "${spec.kind}/${spec.id}"
+    if !name.is_empty() { id.push("/$name") }
+    let skill = spec.kind == "skill"
+    let destination = if skill || spec.kind == "file" { std.path.join(spec.path, name) } else { spec.path.clone() }
+    Action { id, kind: spec.kind.clone(), catalog: catalog.clone(), target: spec.id.clone(),
+        skill: if skill { name.clone() } else { "" }, name: if skill { "" } else { name.clone() },
+        source: source.clone(), destination }
+}
+
+pub fn path_key(path: str) -> str {
+    if std.os.windows() { return std.text.lower(path) }
+    path.clone()
+}
+
+pub fn inside_catalog(path: str, repository: str) -> bool {
+    let root = path_key(repository)
+    let leaf = path_key(path)
+    leaf == root || std.path.is_under_in(.Posix, leaf, root)
+}
+
+priv fn check_destination(paths: Roots, catalogs: Vec<Catalog>, a: Action) needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let resolved = resolve_destination(paths, a.destination) ?? a.destination.clone()
+    for catalog in catalogs {
+        if inside_catalog(a.destination, catalog.repository) || inside_catalog(resolved, catalog.repository) {
+            let label = if a.kind == "file" { "${a.target}/${a.name}" } else { a.target.clone() }
+            fail Invalid { message: "${a.kind} destination for $label must not be inside a catalog repository" }
+        }
+    }
+}
+
+pub fn plan(cmd: terran.Command, paths: Roots, catalogs: Vec<Catalog>, prior: Receipt, holds: Vec<str>) -> Plan
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid, Diagnostic } {
+    if !prior.primary.is_empty() && (prior.primary != catalogs[0].id || prior.path != catalogs[0].repository) {
+        fail Diagnostic { code: "repository_mismatch", message: "receipt repository differs from enrollment" }
+    }
+    let specs = targets(paths)
+    let platform = host_platform()
+    let input = terran.Selection { platform: platform.clone(), holds: holds.clone() }
+    let candidates: Vec<Action> = []
+    let claimed = Map.new<str, str>()
+    let settings_paths = Set.new<str>()
+    let settings_sources = Map.new<str, str>()
+    let sources = Map.new<str, str>()
+    let unknown = Invalid { message: "unknown projection target" }
+    for catalog in catalogs {
+        for item in catalog.items {
+            let i = specs.find_index { s => s.kind == item.kind && s.id == item.target } ?? fail unknown
+            let spec = specs[i]
+            let a = candidate(spec, item.name, catalog.id, item.source)
+            let active = item.platforms.is_empty() || item.platforms.contains(platform)
+            if active && std.os.windows() && item.target == "claude-hook" {
+                fail Invalid { message: "claude-hook requires Unix executable permissions; restrict it to linux and darwin" }
+            }
+            let settings = item.kind == "json-keys"
+            // A split skill declaration can still supply the content hash
+            // for a target being removed, even when filtering to that target.
+            let key = if item.kind == "skill" { "skill/${item.name}" } else { a.id.clone() }
+            sources.insert("${catalog.id}/$key", item.hash.clone())
+            if settings && active { let _ = settings_paths.insert(a.destination.clone()) }
+            if cmd.target != "all" && cmd.target != spec.group { continue }
+            let settings_id = "${catalog.id}/${item.target}"
+            if (std.os.windows() || item.kind != "skill") && (!settings || !settings_sources.contains(settings_id)) {
+                check_destination(paths, catalogs, a)?
+                if active {
+                    let owner = if settings { "json-keys/${item.target}" } else { a.id.clone() }
+                    let destination = path_key(a.destination)
+                    if claimed.lookup(destination) is .Some(old) {
+                        fail Diagnostic { code: "manifest_invalid", message: "$old and $owner both resolve to ${a.destination}",
+                            next: "set CODEX_HOME and XDG_CONFIG_HOME so each item has its own destination" }
+                    }
+                    claimed.insert(destination, owner)
+                }
+                if settings { settings_sources.insert(settings_id, item.source.clone()) }
+            }
+            if settings && item.name.is_empty() { continue }
+            input.items.push(terran.Candidate { id: a.id.clone(), platforms: item.platforms.clone() })
+            candidates.push(move a)
+        }
+    }
+    for entry in prior.entries.values_view() {
+        let i = specs.find_index { s => s.kind == entry.kind && s.id == entry.target } ?? fail unknown
+        if cmd.target != "all" && cmd.target != specs[i].group { continue }
+        let source = if entry.kind == "json-keys" { settings_sources.get("${entry.catalog}/${entry.target}") ?? "" } else { entry.source.clone() }
+        let a = candidate(specs[i], entry.name, entry.catalog, source)
+        input.items.push(terran.Candidate { id: a.id.clone(), prior: true })
+        candidates.push(move a)
+    }
+
+    let result = Plan {}
+    let bind = cmd.op is "plan" | "apply"
+    let collisions = ""
+    let bindings = ""
+    let settings = Settings {}
+    // Selection is sorted by ID. Append both binding lists in that same order.
+    for step in terran.select_items(input) {
+        let a = candidates[step.index].clone()
+        // A hold needs only membership, including receipt-only removals.
+        if cmd.op == "hold" { result.actions.push(move a); continue }
+        let key = if a.kind == "skill" { "skill/${a.skill}" } else { a.id.clone() }
+        let hash = sources.get("${a.catalog}/$key") ?? ""
+        if bind && !hash.is_empty() { bindings.push("\nsource ${a.id} $hash") }
+        let removed = input.items[step.index].prior
+        let decision = if !step.action.is_empty() { terran.decide(step.action, step.reason) } else {
+            let old = prior.entries.get(a.id) ?? ReceiptEntry {}
+            match a.kind {
+                "skill" => inspect_skill(paths, a, old, removed, hash),
+                "json-keys" => inspect_key(paths, a, old, removed, hash, mut settings),
+                _ if removed && settings_paths.contains(a.destination) =>
+                    terran.decide("release", "settings keys now own this file; keep it and drop whole-file ownership"),
+                _ => inspect_file(paths, a, old, removed, hash),
+            }
+        }
+        a.action = decision.action
+        a.reason = decision.reason
+        if !(a.action is "noop" | "held" | "excluded") { result.clean = false }
+        if cmd.op == "apply" && step.action.is_empty() {
+            if !removed { result.desired.insert(a.id.clone(), hash.clone()) }
+            if a.kind == "json-keys" { result.files.insert(a.target.clone(), settings.hash.clone()) }
+        }
+        if bind && a.action == "blocked_collision" {
+            let binding = if a.kind != "json-keys" { content_hash(a.destination)? }
+                else if settings.values.lookup(a.name) is .Some(value) { value.clone() }
+                else {
+                    if settings.collision.is_empty() { settings.collision = content_hash(a.destination)? }
+                    settings.collision.clone()
+                }
+            collisions.push("\n${a.id} $binding")
+            result.collisions.insert(a.id.clone(), binding)
+        }
+        result.actions.push(move a)
+    }
+    if bind {
+        let overlay = if catalogs.len() == 2 { catalogs[1].fingerprint.clone() } else { "" }
+        let fingerprint = sha("${catalogs[0].fingerprint}\n$overlay")?
+        result.digest = sha("${go_json(std.json.encode(result.actions))}\n$fingerprint$collisions$bindings")?
+        result.fingerprint = fingerprint
+    }
+    result
+}

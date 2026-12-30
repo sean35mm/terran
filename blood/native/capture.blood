@@ -1,0 +1,57 @@
+namespace native
+
+@derive(std.Json)
+priv struct Entry {
+    id: str
+    kind: str
+    target: str
+    name: str
+    @std.Json(omit_empty) reason: str = ""
+}
+
+@derive(std.Json)
+priv struct CaptureResult { schema_version: u64 = 2, items: Vec<Entry> = [] }
+
+priv fn entry(spec: Target, name: str) -> Entry {
+    let id = "${spec.kind}/${spec.id}"
+    if !name.is_empty() { id.push("/$name") }
+    let settings = spec.kind == "json-keys"
+    let kind = if settings && !name.is_empty() { "unowned_key" } else { "unmanaged_entry" }
+    let reason = if settings && name.is_empty() { "unreadable json" } else { "" }
+    Entry { id, kind, target: spec.id.clone(), name: name.clone(), reason }
+}
+
+priv fn collect(spec: Target, mut items: Vec<Entry>) needs { std.sys.Fs, std.os.Libc, Security } {
+    if spec.kind == "json-keys" {
+        let file = read_trusted(spec.path, "settings file", 4 << 20, false) catch {
+            Invalid { .. } => { items.push(entry(spec, "")); return },
+        }
+        if file is .Some(bytes) {
+            if setting_names(bytes.view_of()) is .Some(keys) {
+                for key in keys { if valid_name(spec, key) { items.push(entry(spec, key)) } }
+            } else { items.push(entry(spec, "")) }
+        }
+        return
+    }
+    let info = std.sys.Fs.lstat(spec.path) ?? return
+    if !(spec.kind is "skill" | "file") { items.push(entry(spec, "")); return }
+    if !(info.kind is .Dir) { return }
+    let listing = std.sys.Fs.list(spec.path) ?? return
+    for child in listing {
+        if child.name.starts_with("naru-") || !valid_name(spec, child.name) { continue }
+        if spec.kind == "file" && child.kind is .Dir { continue }
+        items.push(entry(spec, child.name))
+    }
+}
+
+pub fn capture(paths: Roots, group: str, skip: Set<str>) -> str needs { std.sys.Fs, std.os.Libc, Security } {
+    let entries: Vec<Entry> = []
+    for spec in targets(paths) {
+        if group == "all" || group == spec.group { collect(spec, mut entries) }
+    }
+    let ids: Vec<str> = []
+    for item in entries { ids.push(item.id.clone()) }
+    let result = CaptureResult {}
+    for i in terran.unmanaged_indices(ids, skip) { result.items.push(entries[i].clone()) }
+    std.json.encode(result)
+}

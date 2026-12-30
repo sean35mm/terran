@@ -1,0 +1,463 @@
+namespace native
+
+pub struct Invalid { pub message: str }
+
+@derive(std.Json)
+pub struct Enrollment {
+    pub schema_version: u64 = 2,
+    pub repository_id: str = "",
+    pub repository_path: str = "",
+    pub command_center_id: str = "",
+    pub display_name: str = "",
+    @std.Json(omit_empty) pub overlay_id: str = "",
+    @std.Json(omit_empty) pub overlay_path: str = "",
+    @std.Json(omit_empty) pub holds: Vec<str> = [],
+}
+
+priv fn absolute_path(path: str) -> bool {
+    local_path(path) && std.path.is_normalized(path) && (!std.os.windows() || !path.contains("\\"))
+}
+
+priv fn state_version(data: [u8]) -> u64 fails { Invalid } {
+    if !unique_json(data) { fail Invalid { message: "invalid state JSON" } }
+    let root = std.json.Cursor.new(data)
+    let version = root.u64_or("schema_version", 0) ?? 0
+    if !(version is 1 | 2) { fail Invalid { message: "invalid state schema_version" } }
+    version
+}
+
+pub fn decode_enrollment(data: [u8]) -> Enrollment fails { Invalid } {
+    let version = state_version(data)?
+    let config = std.json.Cursor.new(data)
+    let enrollment = Enrollment {}
+    let invalid = Invalid { message: "invalid enrollment config" }
+    while (config.next_field() ?? fail invalid) is .Some(field) {
+        let key = field.key_str() ?? fail invalid
+        match key {
+            "schema_version" => {},
+            "repository_id" => enrollment.repository_id = field.value.as_str() ?? fail invalid,
+            "repository_path" => enrollment.repository_path = field.value.as_str() ?? fail invalid,
+            "command_center_id" => enrollment.command_center_id = field.value.as_str() ?? fail invalid,
+            "display_name" => enrollment.display_name = field.value.as_str() ?? fail invalid,
+            "overlay_id" if version == 2 => enrollment.overlay_id = field.value.as_str() ?? fail invalid,
+            "overlay_path" if version == 2 => enrollment.overlay_path = field.value.as_str() ?? fail invalid,
+            "holds" if version == 2 => {
+                enrollment.holds = (field.value.decode<Option<Vec<str>>>() ?? fail invalid) ?? []
+            },
+            _ => fail invalid,
+        }
+    }
+    if enrollment.repository_id.is_empty() || enrollment.repository_path.is_empty()
+        || enrollment.command_center_id.is_empty() || enrollment.display_name.is_empty() { fail invalid }
+    let overlay = enrollment.overlay_id
+    if overlay.is_empty() != enrollment.overlay_path.is_empty()
+        || (!overlay.is_empty() && (overlay == enrollment.repository_id || !terran.valid_catalog_name(overlay, false)
+            || !absolute_path(enrollment.overlay_path))) {
+        fail Invalid { message: "invalid enrollment overlay" }
+    }
+    for i in 0..enrollment.holds.len() {
+        let id = enrollment.holds[i]
+        if !valid_id(id) || (i > 0 && enrollment.holds[i - 1] >= id) {
+            fail Invalid { message: "invalid enrollment holds" }
+        }
+    }
+    enrollment
+}
+
+priv fn valid_hash(hash: str) -> bool {
+    if hash.len() != 64 { return false }
+    for i in 0..hash.len() {
+        if !std.text.is_ascii_hexdigit(hash.byte(i)) { return false }
+    }
+    true
+}
+
+// time.Time permits all four-digit years, including the zero value, outside
+// the range of a nanosecond epoch timestamp. Check the date and clock separately.
+priv fn clock_pair(s: str, at: u64, limit: u8) -> bool {
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    std.text.is_ascii_digit(a) && std.text.is_ascii_digit(b) && (a - '0') * 10 + (b - '0') <= limit
+}
+
+priv fn valid_timestamp(s: str) -> bool {
+    if s.len() < 20 || s.byte(10) != 'T' { return false }
+    let _ = std.time.parse_date(s[0..10]) ?? return false
+    if !clock_pair(s, 11, 23) || s.byte(13) != ':' || !clock_pair(s, 14, 59)
+        || s.byte(16) != ':' || !clock_pair(s, 17, 59) { return false }
+    let at = 19u64
+    if s.byte(at) is '.' | ',' {
+        at += 1
+        while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+        if at == 20 { return false }
+    }
+    if at + 1 == s.len() { return s.byte(at) == 'Z' }
+    at + 6 == s.len() && (s.byte(at) is '+' | '-') && clock_pair(s, at + 1, 23)
+        && s.byte(at + 3) == ':' && clock_pair(s, at + 4, 59)
+}
+
+pub struct ReceiptEntry {
+    pub kind: str = "",
+    pub catalog: str = "",
+    pub target: str = "",
+    pub name: str = "",
+    pub source: str = "",
+    pub destination: str = "",
+    pub strategy: str = "",
+    pub source_hash: str = "",
+    pub applied_hash: str = "",
+    pub origin: str = "",
+    pub original_hash: str = "",
+    pub original_mode: u64 = 0,
+    pub backup: str = "",
+    // Private JSON, not a string to quote. Empty means absent, not null.
+    pub original_value: str = "",
+    pub applied_at: str = "0001-01-01T00:00:00Z",
+    pub build: str = "",
+}
+
+// Decode one entry at a time. The enclosing array determines which fields
+// are legal, not the entry's self-reported kind. v1 infers kind and catalog.
+priv fn receipt_entry(row: std.json.Cursor, section: str, version: u64) -> ReceiptEntry needs { Digest } fails { Invalid } {
+    let skill = section == "projections"
+    let settings = section == "json_keys"
+    let managed = !skill && !settings
+    let kind = match section {
+        "projections" => "skill",
+        "json_keys" => "json-keys",
+        "instructions" => "instruction",
+        "configs" => "config",
+        _ => "",
+    }
+    let entry = ReceiptEntry { kind }
+    let invalid = Invalid { message: "invalid receipt entry" }
+    let fields = row
+    while (fields.next_field() ?? fail invalid) is .Some(field) {
+        let key = field.key_str() ?? fail invalid
+        let value = field.value
+        match key {
+            "target" => entry.target = value.as_str() ?? fail invalid,
+            "terran_build_version" => entry.build = value.as_str() ?? fail invalid,
+            "applied_at" => {
+                if (value.kind() ?? fail invalid) is .Null { continue }
+                let raw = value.as_str_raw() ?? fail invalid
+                entry.applied_at = std.bytes.to_str_ascii(raw) ?? fail invalid
+            },
+            "catalog" if version == 2 => entry.catalog = value.as_str() ?? fail invalid,
+            "skill" if skill => entry.name = value.as_str() ?? fail invalid,
+            "key" if settings => entry.name = value.as_str() ?? fail invalid,
+            // Keep the raw value for restoration, and its canonical hash for planning.
+            "original_value" if settings => {
+                let raw = value.raw() ?? fail invalid
+                entry.original_value = std.bytes.to_str(raw) ?? fail invalid
+                entry.original_hash = value_hash(raw)?
+            },
+            "source" if !settings => entry.source = value.as_str() ?? fail invalid,
+            "destination" if !settings => entry.destination = value.as_str() ?? fail invalid,
+            "strategy" if !settings => entry.strategy = value.as_str() ?? fail invalid,
+            "applied_hash" if !skill || version == 2 => entry.applied_hash = value.as_str() ?? fail invalid,
+            "origin" if !skill || version == 2 => entry.origin = value.as_str() ?? fail invalid,
+            "kind" if section == "managed" => entry.kind = value.as_str() ?? fail invalid,
+            "name" if section == "managed" => entry.name = value.as_str() ?? fail invalid,
+            "source_hash" if managed => entry.source_hash = value.as_str() ?? fail invalid,
+            "original_hash" if managed => entry.original_hash = value.as_str() ?? fail invalid,
+            "original_mode" if managed => entry.original_mode = value.as_u64() ?? fail invalid,
+            "backup" if managed => entry.backup = value.as_str() ?? fail invalid,
+            _ => fail invalid,
+        }
+    }
+    if managed && !(entry.kind is "instruction" | "config" | "file") { fail invalid }
+    entry
+}
+
+priv fn canonical_skill(source: str) -> bool needs { std.sys.Fs } {
+    // A removed skill may no longer exist. resolve alone also resolves
+    // missing paths through symlinks, so distinguish absence first.
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        std.sys.IoError { .. } => return false,
+    }
+    (resolved_path(source) ?? return false) == source
+}
+
+// Checks shared by the codec in both directions. Catalog membership and
+// fixed paths still require the enrollment and roots at load time.
+priv fn valid_receipt_fields(entry: ReceiptEntry) -> bool {
+    if entry.catalog.is_empty() || !valid_timestamp(entry.applied_at) { return false }
+    if entry.kind == "skill" && entry.strategy == "symlink" {
+        return entry.applied_hash.is_empty() && entry.origin.is_empty()
+    }
+    if !valid_hash(entry.applied_hash) || !(entry.origin is "created" | "adopted") { return false }
+    if entry.kind == "json-keys" {
+        return !entry.original_value.is_empty() == (entry.origin == "adopted")
+    }
+    if entry.strategy != "copy" { return false }
+    if entry.kind == "skill" { return true }
+    if !valid_hash(entry.source_hash) { return false }
+    if entry.origin == "created" {
+        return entry.original_hash.is_empty() && entry.original_mode == 0 && entry.backup.is_empty()
+    }
+    valid_hash(entry.original_hash) && entry.original_mode <= 0o777 && (entry.original_mode & 0o022) == 0
+        && absolute_path(entry.backup)
+}
+
+priv fn valid_receipt_item(entry: ReceiptEntry, spec: Target, repository: str, state: str) -> bool needs { std.sys.Fs } {
+    if !valid_name(spec, entry.name) || !valid_receipt_fields(entry) { return false }
+    if entry.kind == "json-keys" { return true }
+    if !absolute_path(entry.source) || (entry.source != repository && !std.path.is_under_in(.Posix, entry.source, repository)) {
+        return false
+    }
+    // A changed CODEX_HOME is drift, not a malformed receipt.
+    let moved = entry.kind == "instruction" && entry.target == "codex-global"
+        && absolute_path(entry.destination) && entry.destination.ends_with("/AGENTS.md")
+    if !moved && entry.destination != std.path.join(spec.path, entry.name) { return false }
+    if entry.kind == "skill" { return canonical_skill(entry.source) }
+    if entry.origin == "created" { return true }
+    let leaf = if entry.kind == "file" { "file/${entry.target}/${entry.name}" } else { entry.target }
+    entry.backup == std.path.join(state, "terran/backups/$leaf/original")
+}
+
+priv fn receipt_id(entry: ReceiptEntry) -> str {
+    let id = "${entry.kind}/${entry.target}"
+    if !entry.name.is_empty() { id.push("/${entry.name}") }
+    id
+}
+
+pub struct Receipt {
+    pub primary: str = ""
+    pub path: str = ""
+    pub version: str = ""
+    pub fingerprint: str = ""
+    pub entries: Map<str, ReceiptEntry> = Map.new<str, ReceiptEntry>()
+}
+
+pub fn decode_receipt(data: [u8], enrollment: Enrollment, roots: Roots) -> Receipt needs { std.sys.Fs, Digest } fails { Invalid } {
+    let version = state_version(data)?
+    let receipt = std.json.Cursor.new(data)
+    let invalid = Invalid { message: "invalid receipt" }
+    // As in Go Capture, the receipt supplies the primary catalog identity;
+    // only the overlay identity and location come from the enrollment.
+    let primary = receipt.str_or("repository_id", "") ?? fail invalid
+    let path = receipt.str_or("repository_path", "") ?? fail invalid
+    if primary.is_empty() || !absolute_path(path) { fail Invalid { message: "invalid receipt repository" } }
+    let specs = targets(roots)
+    let result = Receipt { primary, path }
+    while (receipt.next_field() ?? fail invalid) is .Some(field) {
+        let section = field.key_str() ?? fail invalid
+        match section {
+            "schema_version" | "repository_id" | "repository_path" => continue,
+            "repository_version" => {
+                result.version = field.value.as_str() ?? fail invalid
+                continue
+            },
+            "manifest_fingerprint" => {
+                result.fingerprint = field.value.as_str() ?? fail invalid
+                continue
+            },
+            "projections" => {},
+            "managed" | "json_keys" if version == 2 => {},
+            "instructions" | "configs" if version == 1 => {},
+            _ => fail invalid,
+        }
+        let rows = field.value
+        if (rows.kind() ?? fail invalid) is .Null { continue }
+        while (rows.next_elem() ?? fail invalid) is .Some(row) {
+            let entry = receipt_entry(row, section, version)?
+            if version == 1 { entry.catalog = result.primary.clone() }
+            let repository = if entry.catalog == result.primary { result.path }
+                else if !enrollment.overlay_id.is_empty() && entry.catalog == enrollment.overlay_id { enrollment.overlay_path }
+                else { fail Invalid { message: "invalid receipt catalog" } }
+            let index = specs.find_index { spec => spec.kind == entry.kind && spec.id == entry.target } ?? fail invalid
+            if !valid_receipt_item(entry, specs[index], repository, roots.state) { fail invalid }
+            let id = receipt_id(entry)
+            if result.entries.contains(id) { fail Invalid { message: "duplicate receipt entry" } }
+            result.entries.insert(move id, move entry)
+        }
+    }
+    result
+}
+
+// Mirror Go's three wire types. The planner's original_hash for a settings
+// key is derived, not a field of the receipt.
+priv fn receipt_section(mut out: std.json.Writer, section: str, rows: [ReceiptEntry], indices: Vec<u64>) fails { Invalid } {
+    let skill = section == "projections"
+    let managed = section == "managed"
+    if indices.is_empty() {
+        if skill { out.field_null(section) }
+        return
+    }
+    out.key(section)
+    out.begin_array()
+    for i in indices {
+        let entry = rows[i]
+        out.begin_object()
+        if managed { out.field_str("kind", entry.kind) }
+        out.field_str("catalog", entry.catalog)
+        if skill { out.field_str("skill", entry.name) }
+        out.field_str("target", entry.target)
+        if managed && !entry.name.is_empty() { out.field_str("name", entry.name) }
+        if skill || managed {
+            out.field_str("source", entry.source)
+            out.field_str("destination", entry.destination)
+            out.field_str("strategy", entry.strategy)
+        } else {
+            out.field_str("key", entry.name)
+        }
+        if managed { out.field_str("source_hash", entry.source_hash) }
+        if !entry.applied_hash.is_empty() { out.field_str("applied_hash", entry.applied_hash) }
+        if !entry.origin.is_empty() { out.field_str("origin", entry.origin) }
+        if managed && entry.origin == "adopted" {
+            out.field_str("original_hash", entry.original_hash)
+            if entry.original_mode != 0 { out.field_u64("original_mode", entry.original_mode) }
+            out.field_str("backup", entry.backup)
+        }
+        if section == "json_keys" && !entry.original_value.is_empty() {
+            let invalid = Invalid { message: "invalid receipt original value" }
+            if !unique_json(entry.original_value) { fail invalid }
+            out.field_raw("original_value", entry.original_value) ?? fail invalid
+        }
+        out.field_str("applied_at", entry.applied_at)
+        out.field_str("terran_build_version", entry.build)
+        out.end_object()
+    }
+    out.end_array()
+}
+
+pub fn encode_receipt(receipt: Receipt) -> str fails { Invalid } {
+    let invalid = Invalid { message: "invalid receipt" }
+    if receipt.primary.is_empty() || !absolute_path(receipt.path) { fail invalid }
+    // Go apply orders projections by skill first, unlike the map IDs. Sort
+    // indices rather than copying entries and their private original values.
+    let rows = receipt.entries.values_view()
+    let skills: Vec<u64> = []
+    let managed: Vec<u64> = []
+    let settings: Vec<u64> = []
+    for i in 0..rows.len() {
+        let entry = rows[i]
+        let id = receipt_id(entry)
+        if receipt.entries.keys_view()[i] != id || !valid_id(id) || !valid_receipt_fields(entry) { fail invalid }
+        match entry.kind {
+            "skill" => skills.push(i),
+            "instruction" | "config" | "file" => managed.push(i),
+            "json-keys" => settings.push(i),
+            _ => fail invalid,
+        }
+    }
+    skills.sort_by { a, b => rows[a].name.cmp(rows[b].name).then(rows[a].target.cmp(rows[b].target)) }
+    managed.sort_by { a, b =>
+        rows[a].kind.cmp(rows[b].kind).then(rows[a].target.cmp(rows[b].target)).then(rows[a].name.cmp(rows[b].name))
+    }
+    settings.sort_by { a, b => rows[a].target.cmp(rows[b].target).then(rows[a].name.cmp(rows[b].name)) }
+
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("schema_version", 2)
+    out.field_str("repository_id", receipt.primary)
+    out.field_str("repository_path", receipt.path)
+    out.field_str("repository_version", receipt.version)
+    out.field_str("manifest_fingerprint", receipt.fingerprint)
+    receipt_section(mut out, "projections", rows, skills)?
+    receipt_section(mut out, "managed", rows, managed)?
+    receipt_section(mut out, "json_keys", rows, settings)?
+    out.end_object()
+    let pretty = std.json.format_pretty_with(out.finish(), std.json.PrettyOptions { max_output: 4 << 20 }) ?? fail invalid
+    let data = "${go_json(pretty)}\n"
+    if data.len() > 4 << 20 { fail Invalid { message: "receipt exceeds 4194304 bytes" } }
+    data
+}
+
+test "legacy skills require the fixed leaf and do not import holds" {
+    provide { std.sys.MemFs, Digest } {
+        let roots = Roots { home: "/fixture", config: "/config", state: "/state", codex: "/codex" }
+        let config = decode_enrollment(r#"{"schema_version":2,"repository_id":"primary","repository_path":"/repo",
+            "command_center_id":"cc-test","display_name":"Test","holds":["skill/agents/held"]}"#)?
+        let receipt = r#"{"schema_version":1,"repository_id":"primary","repository_path":"/repo",
+            "projections":[{"skill":"one","target":"agents","source":"/repo/skills/one",
+            "destination":"/fixture/.agents/skills/one","strategy":"symlink","applied_at":"0001-01-01T00:00:00Z"}]}"#
+        let prior = decode_receipt(receipt, config, roots)?
+        assert prior.entries.len() == 1 && prior.entries.get("skill/agents/one")?.catalog == "primary"
+        assert (try decode_receipt(receipt.replace("/fixture", "/other"), config, roots)) is .Err(_)
+        assert (try decode_receipt(receipt.replace("/repo/skills", "/repo2/skills"), config, roots)) is .Err(_)
+    }
+}
+
+test "receipt v1 upgrade preserves held backups, timestamps and build metadata in v2" {
+    provide { std.sys.MemFs, Digest } {
+        let roots = Roots { home: "/fixture", config: "/config", state: "/state", codex: "/codex" }
+        let config = Enrollment { holds: ["instruction/claude-global"] }
+        let hash = sha("fixture")?
+        let old = r#"{"schema_version":1,"repository_id":"primary","repository_path":"/repo",
+            "repository_version":"0.3.0","manifest_fingerprint":"HASH",
+            "projections":[{"skill":"two","target":"agents","source":"/repo/skills/two",
+            "destination":"/fixture/.agents/skills/two","strategy":"symlink","terran_build_version":"legacy"},
+            {"skill":"one","target":"claude","source":"/repo/skills/one",
+            "destination":"/fixture/.claude/skills/one","strategy":"symlink"}],
+            "instructions":[{"target":"claude-global","source":"/repo/policy","destination":"/fixture/.claude/CLAUDE.md",
+            "strategy":"copy","source_hash":"HASH","applied_hash":"HASH","origin":"adopted","original_hash":"HASH",
+            "original_mode":416,"backup":"/state/terran/backups/claude-global/original",
+            "applied_at":"2025-02-01T03:04:05.123456789-07:00","terran_build_version":"v1\u0026dev"}],
+            "configs":[{"target":"mise-config","source":"/repo/mise","destination":"/config/mise/config.toml",
+            "strategy":"copy","source_hash":"HASH","applied_hash":"HASH","origin":"created"}]}"#.replace("HASH", hash)
+        let encoded = encode_receipt(decode_receipt(old, config, roots)?)?
+        assert encoded.starts_with("{\n  \"schema_version\": 2,") && encoded.ends_with("}\n")
+        assert !encoded.contains("\"instructions\"") && !encoded.contains("\"json_keys\"")
+        assert encoded.find("\"one\"")? < encoded.find("\"two\"")?
+        assert encoded.find("\"config\"")? < encoded.find("\"instruction\"")?
+        let upgraded = decode_receipt(encoded, config, roots)?
+        assert upgraded.version == "0.3.0" && upgraded.fingerprint == hash && upgraded.entries.len() == 4
+        assert upgraded.entries.get("skill/agents/two")?.build == "legacy"
+        let held = upgraded.entries.get(config.holds[0])?
+        assert held.catalog == "primary" && held.original_mode == 0o640 && held.original_hash == hash
+        assert held.backup == "/state/terran/backups/claude-global/original"
+        assert held.applied_at == "2025-02-01T03:04:05.123456789-07:00" && held.build == "v1&dev"
+        assert encode_receipt(upgraded)? == encoded
+    }
+}
+
+test "adopted settings require a unique original value, including JSON null" {
+    provide { std.sys.MemFs, Digest } {
+        let roots = Roots { home: "/fixture", config: "/config", state: "/state", codex: "/codex" }
+        let receipt = r#"{"schema_version":2,"repository_id":"primary","repository_path":"/repo",
+            "json_keys":[{"catalog":"primary","target":"claude-settings","key":"theme","origin":"adopted",
+            "applied_hash":"abcdefAB01234567abcdefAB01234567abcdefAB01234567abcdefAB01234567","original_value":null}]}"#
+        let id = "json-keys/claude-settings/theme"
+        let prior = decode_receipt(receipt, Enrollment {}, roots)?
+        let data = encode_receipt(prior)?
+        assert data.contains("\"original_value\": null") && data.contains("\"projections\": null")
+        assert decode_receipt(data, Enrollment {}, roots)?.entries.get(id)?.original_value == "null"
+        let missing = receipt.replace(r#","original_value":null"#, "")
+        let duplicate = receipt.replace("null", r#"[{"a":1,"\u0061":2}]"#)
+        assert (try decode_receipt(missing, Enrollment {}, roots)) is .Err(_)
+        assert (try decode_receipt(duplicate, Enrollment {}, roots)) is .Err(_)
+        assert (try decode_receipt(receipt.replace("adopted", "created"), Enrollment {}, roots)) is .Err(_)
+        for bad in ["", "true false", r#"{"a":1,"\u0061":2}"#] {
+            let item = prior.entries.get(id)?
+            item.original_value = bad.clone()
+            prior.entries.insert(id.clone(), move item)
+            assert (try encode_receipt(prior)) is .Err(_)
+        }
+    }
+}
+
+test "receipt settings keep raw JSON, including nested numbers, without leaking derived fields" {
+    provide { std.sys.MemFs, Digest } {
+        let roots = Roots { home: "/fixture", config: "/config", state: "/state", codex: "/codex" }
+        let receipt = Receipt { primary: "primary", path: "/repo" }
+        let raw = r#"{"list":[9007199254740993,1.20e+3,"<x>",null,[]]}"#
+        let entry = ReceiptEntry { kind: "json-keys", catalog: "primary", target: "claude-settings", name: "theme",
+            applied_hash: sha("example")?, origin: "adopted", original_value: raw.clone(), build: "test" }
+        receipt.entries.insert(receipt_id(entry), entry.clone())
+        entry.name = "model"
+        entry.origin = "created"
+        entry.original_value = ""
+        receipt.entries.insert(receipt_id(entry), move entry)
+        let data = encode_receipt(receipt)?
+        assert data.find("\"model\"")? < data.find("\"theme\"")?
+        assert data.count("\"original_value\"") == 1 && !data.contains("original_hash")
+        assert data.contains("9007199254740993") && data.contains("1.20e+3") && data.contains("\\u003cx\\u003e")
+        let decoded = decode_receipt(data, Enrollment {}, roots)?
+        let theme = decoded.entries.get("json-keys/claude-settings/theme")?
+        assert theme.original_hash == value_hash(raw)? && theme.original_value.contains("[]")
+        assert encode_receipt(decoded)? == data
+    }
+}

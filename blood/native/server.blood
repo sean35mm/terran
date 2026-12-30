@@ -1,0 +1,5 @@
+namespace native.server
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    provide { std.os.Libc, native.Security, native.Digest, std.tasks.PoolTasks } { native.serve() }
+}

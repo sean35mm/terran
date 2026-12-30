@@ -1,0 +1,83 @@
+namespace terran
+
+// Paths, settings and receipt contents stay with the host. Each index names
+// either a desired item or the old receipt entry for a possible removal.
+@derive(std.Json)
+pub struct Candidate {
+    pub id: str
+    pub prior: bool = false
+    pub platforms: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Selection {
+    pub platform: str
+    pub holds: Vec<str> = []
+    pub items: Vec<Candidate> = []
+}
+
+@derive(std.Json)
+pub struct Step {
+    pub index: u64
+    pub action: str = ""
+    pub reason: str = ""
+}
+
+// A platform change retires an owned item. It only excludes an unowned
+// one. Holds override both cases, including an item gone from the catalog.
+pub fn select_items(input: Selection) -> Vec<Step> {
+    let held = Set.new<str>()
+    for id in input.holds { let _ = held.insert(id.clone()) }
+    let prior = Set.new<str>()
+    let desired = Set.new<str>()
+    for item in input.items {
+        if item.prior {
+            let _ = prior.insert(item.id.clone())
+        } else if item.platforms.is_empty() || item.platforms.contains(input.platform) {
+            let _ = desired.insert(item.id.clone())
+        }
+    }
+    let steps: Vec<Step> = []
+    for index in 0..input.items.len() {
+        let item = input.items[index]
+        let wanted = desired.contains(item.id)
+        if item.prior && wanted { continue }
+        if !item.prior && !wanted && prior.contains(item.id) { continue }
+        if held.contains(item.id) {
+            steps.push(Step { index, action: "held", reason: "held on this machine" })
+        } else if !item.prior && !wanted {
+            let platforms = std.text.join(item.platforms, ",")
+            steps.push(Step { index, action: "excluded", reason: "${platforms}-only" })
+        } else {
+            steps.push(Step { index })
+        }
+    }
+    steps.sort_by { a, b => input.items[a.index].id.cmp(input.items[b.index].id) }
+    steps
+}
+
+pub fn unmanaged_indices(ids: Vec<str>, skip: Set<str>) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in 0..ids.len() {
+        if !skip.contains(ids[i]) { result.push(i) }
+    }
+    result.sort_by { a, b => ids[a].cmp(ids[b]) }
+    result
+}
+
+test "a held platform removal must use the old receipt without inspection" {
+    let data = std.json.Cursor.new(r#"{
+        "platform":"linux", "holds":["skill/agents/held"], "items":[
+            {"id":"skill/agents/held","platforms":["darwin"]},
+            {"id":"skill/agents/held","prior":true},
+            {"id":"skill/agents/new","platforms":["darwin"]},
+            {"id":"skill/agents/active","prior":true},
+            {"id":"skill/agents/active"}
+        ]
+    }"#)
+    let steps = select_items(data.decode<Selection>()?)
+    assert steps.len() == 3
+    assert steps[0].index == 4 && steps[0].action.is_empty()
+    assert steps[1].index == 1 && steps[1].action == "held"
+    assert steps[2].index == 2 && steps[2].action == "excluded"
+}

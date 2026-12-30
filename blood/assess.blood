@@ -1,0 +1,189 @@
+namespace terran
+
+@derive(std.Json)
+pub struct CheckAssessment { pub result: str, pub reason: str }
+
+@derive(std.Json)
+pub struct DeviceAssessment { pub fit: str, pub checks: Vec<CheckAssessment> }
+
+@derive(std.Json)
+pub struct Placement {
+    result: str,
+    @std.Json(omit_empty) device_id: str = "",
+    @std.Json(omit_empty) route: str = "",
+    @std.Json(omit_empty) choices: Vec<str> = [],
+    @std.Json(omit_empty) reason: str = "",
+}
+
+@derive(std.Json)
+pub struct Assessment {
+    pub incomplete: bool,
+    pub placement: Option<Placement>,
+    pub devices: Vec<DeviceAssessment>,
+}
+
+priv struct Readiness {
+    refresh: bool,
+    required: Vec<str>,
+    os: str,
+    minimum_go: str,
+}
+
+priv fn capabilities(task: bool, requirement: bool) -> Vec<str> {
+    if task { return ["executor.available", "environment.os", "checkout.matches", "go.active"] }
+    if requirement { return ["environment.os"] }
+    ["configuration"]
+}
+
+@derive(std.Json)
+pub struct ProbeScope {
+    pub task: bool
+    pub requirement: bool
+    pub refresh: bool
+    pub local_error: str
+    pub permission: str
+    pub routes: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ProbePlan { pub capabilities: Vec<str>, pub reasons: Vec<str> = [] }
+
+// An empty reason admits a probe. The host supplies only the kinds of
+// routes already selected from the private roster, never their addresses.
+pub fn probe_plan(scope: ProbeScope) -> ProbePlan {
+    let plan = ProbePlan { capabilities: capabilities(scope.task, scope.requirement) }
+    let first = plan.capabilities[0]
+    for route in scope.routes {
+        let reason = match route {
+            "inventory" => "no_binding",
+            "legacy" if first != "configuration" => "unsupported_on_peer",
+            "local" if !scope.local_error.is_empty() &&
+                (scope.local_error != "not_enrolled" || first != "environment.os") => scope.local_error.clone(),
+            "local" if scope.task && scope.permission == "denied" => "denied",
+            _ if !scope.refresh => "refresh_required",
+            _ => "",
+        }
+        plan.reasons.push(move reason)
+    }
+    plan
+}
+
+// The roster and native probe admit only 1.minor.patch with at most four
+// decimal digits per component. Compare numerically, with invalid versions
+// below every valid release, as in go/version.Compare.
+pub fn go_release(version: str) -> u64 {
+    let parts = version.split(".")
+    if parts.len() != 3 || parts[0] != "1" { return 0 }
+    let release = 1u64
+    for i in 1..3 {
+        let part = parts[i]
+        if part.len() > 4 || part.starts_with("+") || (part.len() > 1 && part.starts_with("0")) {
+            return 0
+        }
+        let n = std.num.parse_u64(part) ?? return 0
+        release = release * 10000 + n
+    }
+    release
+}
+
+priv fn Readiness.reason(r: Readiness, capability: str, value: str, move previous: str) -> str {
+    match capability {
+        "executor.available" if value != "native_go" => "executor_unavailable",
+        "environment.os" if value != r.os => "wrong_os",
+        "checkout.matches" if value != "match" => value.clone(),
+        "go.active" if value == "missing" => "runtime_missing",
+        "go.active" if go_release(value) < go_release(r.minimum_go) => "below_minimum",
+        _ => previous,
+    }
+}
+
+priv fn Readiness.device(
+    r: Readiness, row: std.json.Cursor, mut incomplete: bool,
+) -> DeviceAssessment fails { std.json.Bad } {
+    let fit = if r.required[0] == "configuration" { row.str_or("fit", "")? } else { "unknown" }
+    let checks: Vec<CheckAssessment> = []
+    let passed = 0u64
+    // A nil Go slice encodes as null, including on an inventory-only row.
+    let evidence = row.opt_field("checks")? ?? std.json.Cursor.new("[]")
+    while evidence.next_elem()? is .Some(check) {
+        let index = checks.len()
+        let capability = check.field("capability")?.as_str()?
+        let result = check.str_or("result", "")?
+        let reason = check.str_or("reason", "")?
+        let observation = check.opt_field("observation")?
+        if !r.refresh || !check.bool_or("fresh", false)? || observation.is_none() ||
+            index >= r.required.len() || capability != r.required[index] {
+            incomplete = true
+        } else if capability != "configuration" && observation is .Some(obs) {
+            reason = r.reason(capability, obs.str_or("value", "")?, move reason)
+            if reason.is_empty() {
+                result = "pass"
+                passed += 1
+            } else {
+                result = "fail"
+                fit = "blocked"
+            }
+        }
+        checks.push(CheckAssessment { result, reason })
+    }
+    if checks.len() != r.required.len() {
+        incomplete = true
+    } else if passed == r.required.len() {
+        fit = "ready"
+    }
+    DeviceAssessment { fit, checks }
+}
+
+/// Assess only the supplied report. History may explain an unknown result,
+/// but only a complete set of fresh checks on one allowed route can place a task.
+pub fn assessment(data: std.json.Cursor) -> Assessment fails { std.json.Bad } {
+    let task = data.opt_field("task")?.is_some()
+    let requirements = data.opt_field("requirements")? ?? std.json.Cursor.new("[]")
+    let requirement = requirements.next_elem()?
+    let rules = Readiness {
+        refresh: data.field("refresh")?.as_bool()?,
+        required: capabilities(task, requirement.is_some()),
+        os: if requirement is .Some(req) { req.field("equals")?.as_str()? } else { "linux" },
+        minimum_go: data.str_or("minimum_go", "")?,
+    }
+    let incomplete = data.bool_or("incomplete", false)?
+    let devices: Vec<DeviceAssessment> = []
+    let choices: Vec<str> = []
+    let route = ""
+    let rows = data.opt_field("devices")? ?? std.json.Cursor.new("[]")
+    while rows.next_elem()? is .Some(row) {
+        let device = rules.device(row, mut incomplete)?
+        if task && device.fit == "ready" && row.str_or("permission", "")? == "allowed" {
+            choices.push(row.field("id")?.as_str()?)
+            route = row.field("route")?.as_str()?
+        }
+        devices.push(move device)
+    }
+    let placement: Option<Placement> = if !task {
+        .None
+    } else if !rules.refresh {
+        .Some(Placement { result: "none", reason: "refresh_required" })
+    } else if choices.is_empty() {
+        .Some(Placement { result: "none", reason: "no_eligible_route" })
+    } else if choices.len() == 1 {
+        .Some(Placement { result: "recommended", device_id: choices[0].clone(), route })
+    } else {
+        .Some(Placement { result: "tie", choices })
+    }
+    Assessment { incomplete, placement, devices }
+}
+
+test "extra evidence prevents readiness even when every required check passed" {
+    let data = std.json.Cursor.new(r#"{
+        "refresh":true, "requirements":[{"capability":"environment.os","equals":"linux"}],
+        "devices":[{"checks":[
+            {"capability":"environment.os","fresh":true,"observation":{"value":"linux"}},
+            {"capability":"environment.os","fresh":true,"observation":{"value":"linux"},"result":"observed"}
+        ]}]
+    }"#)
+    let report = assessment(data)?
+    assert report.incomplete && report.placement.is_none()
+    assert report.devices[0].fit == "unknown"
+    assert report.devices[0].checks[0].result == "pass"
+    assert report.devices[0].checks[1].result == "observed"
+}

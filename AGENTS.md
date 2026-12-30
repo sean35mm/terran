@@ -1,6 +1,6 @@
 # Terran repository guidance
 
-Terran is a security-sensitive, dependency-free Go CLI for projecting catalog
+Terran is a security-sensitive Blood CLI for projecting catalog
 skills and fixed global instruction files. Make the smallest change that
 preserves its collision, drift, ownership, and receipt guarantees.
 
@@ -10,8 +10,7 @@ preserves its collision, drift, ownership, and receipt guarantees.
   `terran.json`.
 - `instructions/AGENTS.md` is the shared global policy Terran copies to Claude
   Code, OpenCode, and Codex. Keep it separate from this repository's guidance.
-- `internal/terran` owns validation, planning, application, receipts, and
-  diagnostics. `cmd/terran` owns CLI parsing and presentation.
+- Keep shared rules in `blood/` free of I/O capabilities. `blood/native/` owns the CLI, MCP server, filesystem transactions and probes.
 - Do not add arbitrary catalog destinations, commands, modes, or projection
   strategies. Instruction destinations are fixed in code by target ID.
 - Never include credentials, tokens, private machine state, personal absolute
@@ -22,7 +21,7 @@ preserves its collision, drift, ownership, and receipt guarantees.
 
 Read `README.md`, `terran.json`, and the relevant source and tests before
 editing. Preserve strict JSON decoding and schema version 1 until a released
-migration requires otherwise. Tests must use temporary HOME and XDG roots;
+migration requires otherwise. Tests must isolate HOME, USERPROFILE, XDG and CODEX_HOME paths;
 never point Terran tests at a real home directory. Do not inspect or modify the
 developer's actual Terran state except when the user explicitly requests a
 machine migration.
@@ -30,16 +29,18 @@ machine migration.
 Run the narrowest relevant check while iterating. Before delivery, run:
 
 ```sh
-gofmt -w cmd internal
-go test -count=1 ./...
-go test -count=1 -race ./...
-go vet ./...
+sh scripts/build-blood.sh
+sh tests/native.sh
+python3 tests/fleet.py
 sh -n install.sh
+sh tests/install_leaf.sh
+python3 scripts/validate-docs.py docs
 ```
 
-Also validate `terran.json`, scan public content for secrets and private paths,
-and build all supported Darwin/Linux amd64/arm64 targets for release-affecting
-changes. Do not commit, tag, publish, or replace release assets unless the user
+Also validate `terran.json` and scan public content for secrets and private paths.
+For release-affecting changes, build Darwin/Linux amd64 and arm64 and run
+`scripts/build-blood.ps1` and `tests/windows.ps1` on Windows x64 in PowerShell 7.
+Do not commit, tag, publish, or replace release assets unless the user
 explicitly requests that delivery step. Pushing a new `terran.json` version with
 a dated `CHANGELOG.md` heading to `main` publishes a release automatically.
 `main` requires the CI checks: deliver through a pull request that merges itself

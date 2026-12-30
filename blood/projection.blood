@@ -1,0 +1,140 @@
+namespace terran
+
+// Facts describe comparisons made under Terran's filesystem checks. Neither
+// the file bytes nor an original settings value crosses this boundary.
+@derive(std.Json)
+pub struct Decision { pub action: str, pub reason: str = "" }
+
+pub fn decide(action: str, reason: str) -> Decision {
+    Decision { action: action.clone(), reason: reason.clone() }
+}
+
+priv fn record_only() -> Decision {
+    decide("update", "destination already matches catalog; record it")
+}
+
+@derive(std.Json, Copy)
+pub struct Key {
+    pub owned: bool
+    pub present: bool
+    pub intact: bool
+    pub matches: bool
+    pub removed: bool
+    pub created: bool
+    pub restore: bool
+    pub missing_parent: bool
+    pub missing_file: bool
+}
+
+pub fn key_action(k: Key) -> Decision {
+    if !k.owned {
+        if k.present {
+            if k.matches { return decide("adopt", "existing key already has the catalog value") }
+            return decide("blocked_collision", "key exists with a different value")
+        }
+        if k.missing_parent { return decide("create", "settings directory and file will be created") }
+        if k.missing_file { return decide("create", "settings file will be created") }
+        return Decision { action: "create" }
+    }
+    if !k.present { return decide("blocked_drift", "receipt-owned key is missing") }
+    if !k.intact {
+        if !k.removed && k.matches { return record_only() }
+        return decide("blocked_drift", "receipt-owned key changed")
+    }
+    if k.removed {
+        if k.created { return decide("remove", "created key is no longer in the catalog; delete it") }
+        if k.restore { return decide("restore", "replaced key is no longer in the catalog; restore its original value") }
+        return decide("release", "adopted key is no longer in the catalog; drop ownership and keep its value")
+    }
+    if k.matches { return Decision { action: "noop" } }
+    decide("update", "catalog value changed")
+}
+
+@derive(std.Json, Copy)
+pub struct Skill {
+    pub owned: bool
+    pub missing_root: bool
+    pub present: bool
+    pub intact: bool
+    pub matches: bool
+    pub legacy: bool
+    pub removed: bool
+    pub adopted: bool
+}
+
+pub fn skill_action(s: Skill) -> Decision {
+    if s.missing_root {
+        if s.owned { return decide("blocked_drift", "receipt-owned target root is missing") }
+        return decide("create", "target root will be created")
+    }
+    if !s.owned {
+        if !s.present { return Decision { action: "create" } }
+        if s.matches { return decide("adopt", "existing identical directory") }
+        return decide("blocked_collision", "destination exists and is not safely owned")
+    }
+    if !s.intact {
+        if !s.removed && s.matches {
+            return decide("update", "recover interrupted apply (content already matches catalog)")
+        }
+        return decide("blocked_drift", "receipt-owned skill is missing or changed")
+    }
+    if s.removed {
+        if s.adopted {
+            return decide("release", "adopted skill is no longer in manifest; Terran stops managing it and keeps the directory")
+        }
+        return decide("remove", "skill is no longer in manifest")
+    }
+    if s.legacy { return decide("update", "convert live symlink to managed copy") }
+    if s.matches { return Decision { action: "noop" } }
+    decide("update", "skill source changed")
+}
+
+@derive(std.Json, Copy)
+pub struct FileFacts {
+    pub owned: bool
+    pub present: bool
+    pub missing_parent: bool
+    pub reuse_backup: bool
+    pub intact: bool
+    pub matches: bool
+    pub source_changed: bool
+    pub removed: bool
+    pub created: bool
+}
+
+pub fn file_action(f: FileFacts) -> Decision {
+    if !f.owned {
+        if f.missing_parent { return decide("create", "instruction target parent will be created") }
+        if !f.present { return Decision { action: "create" } }
+        if !f.matches { return decide("blocked_collision", "instruction destination differs from source") }
+        if f.reuse_backup {
+            return decide("adopt", "existing exact regular file; reuse exact unreferenced backup")
+        }
+        return decide("adopt", "existing exact regular file")
+    }
+    if !f.intact {
+        if !f.removed && f.matches { return record_only() }
+        return decide("blocked_drift", "receipt-owned instruction is missing or changed")
+    }
+    if f.removed {
+        if f.created { return decide("remove", "created instruction is no longer in manifest") }
+        return decide("restore", "adopted instruction is no longer in manifest")
+    }
+    if f.source_changed { return decide("update", "instruction source changed") }
+    Decision { action: "noop" }
+}
+
+// Replacement eligibility and backup identity stay with the host. A keep
+// creates a persistent hold, whereas a skip applies only to this run.
+pub fn collision_action(kind: str, choice: str) -> Decision {
+    match choice {
+        "keep" => decide("held", "kept existing destination; held on this machine"),
+        "skip" => decide("skip", "keep differing existing file"),
+        "replace" => match kind {
+            "skill" => decide("replace", "replace existing skill; move it to a private backup (not restored on removal)"),
+            "json-keys" => decide("replace", "replace differing existing key; original value is restored on removal"),
+            _ => decide("replace", "replace differing existing file; preserve original in private backup"),
+        },
+        _ => Decision { action: "" },
+    }
+}

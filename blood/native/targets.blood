@@ -1,0 +1,136 @@
+namespace native
+
+pub struct Roots { pub home: str, pub config: str, pub state: str, pub codex: str }
+
+pub fn host_platform() -> str {
+    if std.os.windows() { return "windows" }
+    if std.os.linux() { "linux" } else { "darwin" }
+}
+
+// Keep catalog paths portable and unambiguous under Win32 normalization.
+pub fn windows_leaf(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    for c in name.chars() { if c < 32 || (c is ':' | '/' | '\\' | '?' | '*' | '<' | '>' | '|' | '"') { return false } }
+    let stem = std.text.ascii_lower_str(std.text.trim(std.text.splitn(name, ".", 2)[0]))
+    if stem is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" { return false }
+    if stem.starts_with("com") || stem.starts_with("lpt") {
+        if stem[3..] is "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" { return false }
+    }
+    true
+}
+
+pub fn local_path(path: str) -> bool {
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || std.bytes.find_byte_opt(path, 0).is_some() { return false }
+    if !std.os.windows() { return true }
+    if path.len() < 4 || !std.text.is_ascii_alpha(path.byte(0)) || path.byte(1) != ':' { return false }
+    let tail = path[3..].clone().replace("\\", "/")
+    if tail.starts_with("/") { return false }
+    for part in tail.split("/") {
+        if !part.is_empty() && !windows_leaf(part) { return false }
+    }
+    true
+}
+
+// Keep the same slash-separated spelling for comparisons, joins and receipts.
+pub fn slash_path(path: str) -> str {
+    if std.os.windows() { return path.replace("\\", "/") }
+    path.clone()
+}
+
+pub fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    slash_path(std.path.resolve(path)?)
+}
+
+priv fn root(key: str, fallback: str) -> str needs { std.sys.Env } fails { Invalid } {
+    let value = (std.sys.Env.var_strict(key) ?? fail Invalid { message: "$key must be valid UTF-8" }) ?? ""
+    if value.is_empty() && !fallback.is_empty() { return fallback.clone() }
+    if !local_path(value) {
+        if key.starts_with("XDG_") { fail Invalid { message: "HOME and XDG paths must be absolute" } }
+        fail Invalid { message: "$key must be an absolute path" }
+    }
+    std.path.normalize(slash_path(value))
+}
+
+// A junction above a protected leaf can redirect even a no-follow open.
+// Walk down from the volume, stopping at the first missing component.
+pub fn windows_chain(path: str) needs { std.os.Libc } fails { Invalid } {
+    if !std.os.windows() { return }
+    if path.len() < 4 { fail Invalid { message: "expected a directory below a local drive root" } }
+    let current = path[0..2].clone()
+    let tail = path[3..].clone()
+    for name in tail.split("/") {
+        current = std.path.join(current, name)
+        let info = metadata(current)? ?? return
+        if !(info.kind is .Dir) { fail Invalid { message: "expected a real Windows directory at $current" } }
+    }
+}
+
+pub fn roots() -> Roots needs { std.sys.Env, std.os.Libc } fails { Invalid } {
+    let home = root(if std.os.windows() { "USERPROFILE" } else { "HOME" }, "")?
+    let config = root("XDG_CONFIG_HOME", std.path.join(home, ".config"))?
+    let state = root("XDG_STATE_HOME", std.path.join(home, ".local/state"))?
+    let codex = root("CODEX_HOME", std.path.join(home, ".codex"))?
+    if std.os.windows() {
+        windows_chain(home)?
+        windows_chain(std.path.join(config, "terran"))?
+        windows_chain(std.path.join(state, "terran"))?
+        windows_chain(codex)?
+    }
+    Roots { home, config, state, codex }
+}
+
+// A catalog or receipt can select a target, never supply its destination.
+pub struct Target { pub kind: str, pub id: str, pub group: str, pub path: str }
+
+pub fn targets(roots: Roots) -> Vec<Target> {
+    [
+        Target { kind: "skill", id: "agents", group: "agents", path: std.path.join(roots.home, ".agents/skills") },
+        Target { kind: "skill", id: "claude", group: "claude", path: std.path.join(roots.home, ".claude/skills") },
+        Target { kind: "instruction", id: "claude-global", group: "claude", path: std.path.join(roots.home, ".claude/CLAUDE.md") },
+        Target { kind: "instruction", id: "opencode-global", group: "opencode", path: std.path.join(roots.config, "opencode/AGENTS.md") },
+        Target { kind: "instruction", id: "codex-global", group: "codex", path: std.path.join(roots.codex, "AGENTS.md") },
+        Target { kind: "config", id: "opencode-config", group: "opencode", path: std.path.join(roots.config, "opencode/opencode.json") },
+        Target { kind: "config", id: "naru-runtime", group: "opencode", path: std.path.join(roots.config, "opencode/naru-runtime.json") },
+        Target { kind: "config", id: "mise-config", group: "mise", path: std.path.join(roots.config, "mise/config.toml") },
+        Target { kind: "config", id: "mise-lock", group: "mise", path: std.path.join(roots.config, "mise/mise.lock") },
+        Target { kind: "config", id: "ssh-config", group: "ssh", path: std.path.join(roots.home, ".ssh/terran-fleet.conf") },
+        Target { kind: "config", id: "ssh-authorized-keys", group: "ssh", path: std.path.join(roots.home, ".ssh/authorized_keys") },
+        Target { kind: "json-keys", id: "claude-settings", group: "claude", path: std.path.join(roots.home, ".claude/settings.json") },
+        Target { kind: "json-keys", id: "t3-settings", group: "t3", path: std.path.join(roots.home, ".t3/userdata/settings.json") },
+        Target { kind: "json-keys", id: "opencode-settings", group: "opencode", path: std.path.join(roots.config, "opencode/opencode.json") },
+        Target { kind: "file", id: "claude-agent", group: "claude", path: std.path.join(roots.home, ".claude/agents") },
+        Target { kind: "file", id: "claude-command", group: "claude", path: std.path.join(roots.home, ".claude/commands") },
+        Target { kind: "file", id: "claude-hook", group: "claude", path: std.path.join(roots.home, ".claude/hooks") },
+        Target { kind: "file", id: "opencode-plugin", group: "opencode", path: std.path.join(roots.config, "opencode/plugins") },
+        Target { kind: "file", id: "opencode-tool", group: "opencode", path: std.path.join(roots.config, "opencode/tool") },
+        Target { kind: "file", id: "opencode-command", group: "opencode", path: std.path.join(roots.config, "opencode/command") },
+    ]
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.contains("..") { return false }
+    for c in id.chars() { if std.text.is_whitespace(c) { return false } }
+    let parts = std.text.splitn(id, "/", 4)
+    for part in parts { if part.is_empty() { return false } }
+    if parts.len() == 2 { return parts[0] is "instruction" | "config" }
+    parts.len() == 3 && (parts[0] is "skill" | "file" | "json-keys")
+}
+
+pub fn valid_name(spec: Target, name: str) -> bool {
+    if std.os.windows() && (spec.kind is "file" | "skill") && !windows_leaf(name) { return false }
+    if spec.kind == "skill" { return terran.valid_catalog_name(name, false) }
+    if spec.kind == "json-keys" { return valid_id("json-keys/${spec.id}/$name") }
+    if spec.kind != "file" { return name.is_empty() }
+    if name.is_empty() || name.len() > 128 || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || !(c is '.' | '_' | '-') { return false }
+    }
+    match spec.id {
+        "claude-hook" => true,
+        "opencode-plugin" => name.ends_with(".js") || name.ends_with(".ts"),
+        "opencode-tool" => name.ends_with(".ts"),
+        _ => name.ends_with(".md"),
+    }
+}

@@ -1,0 +1,433 @@
+namespace native
+
+priv const SSH_TIMEOUT: u64 = 10_000_000_000
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Peer {
+    pub name: str = ""
+    pub platform: str = ""
+    pub ssh: str = ""
+    @std.Json(omit_empty) pub user: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FleetInventory { schema_version: u64, command_centers: Vec<Peer> = [] }
+
+priv fn valid_user(user: str) -> bool {
+    if user.is_empty() { return true }
+    if user.len() > 32 || (!std.text.is_ascii_alpha(user.byte(0)) && user.byte(0) != '_') { return false }
+    for i in 1..user.len() {
+        let b = user.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '_' | '.' | '-') { return false }
+    }
+    true
+}
+
+priv fn decode_inventory(data: [u8]) -> Vec<Peer> fails { Invalid } {
+    let invalid = Invalid { message: "invalid inventory JSON" }
+    if !unique_json(data) { fail invalid }
+    let list = std.json.decode_bytes<FleetInventory>(data) ?? fail invalid
+    if list.schema_version != 1 { fail Invalid { message: "unsupported schema_version ${list.schema_version}" } }
+    let seen = Set.new<str>()
+    for peer in list.command_centers {
+        check_name(peer.name)?
+        let label = "command center ${std.json.encode(peer.name)}"
+        if !seen.insert(peer.name.clone()) { fail Invalid { message: "duplicate $label" } }
+        if !terran.valid_platform(peer.platform) { fail Invalid { message: "$label has unsupported platform" } }
+        if !terran.report_id(peer.ssh) { fail Invalid { message: "$label has an invalid ssh alias" } }
+        if !valid_user(peer.user) { fail Invalid { message: "$label has an invalid ssh user" } }
+    }
+    list.command_centers
+}
+
+pub fn inventory(overlay: str) -> Vec<Peer> needs { std.sys.Fs, std.os.Libc, Security } fails { Diagnostic } {
+    if overlay.is_empty() { return [] }
+    let path = std.path.join(overlay, "command-centers.json")
+    try {
+        let data = read_trusted(path, "command center inventory", 1 << 20, false)? ?? return []
+        decode_inventory(data.view_of())?
+    } catch {
+        Invalid { message } => fail Diagnostic { code: "manifest_invalid", message: "command-centers.json: $message",
+            next: "fix command-centers.json in the overlay catalog" },
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MachineSummary {
+    name: str = ""
+    platform: str = ""
+    local: bool = false
+    reachable: bool = false
+    @std.Json(omit_empty) terran_version: str = ""
+    @std.Json(omit_empty) catalog_commit: str = ""
+    @std.Json(omit_empty) overlay_commit: str = ""
+    clean: bool = false
+    healthy: bool = false
+    held: u64 = 0
+    drifted: u64 = 0
+    blocked: u64 = 0
+    tools_missing: u64 = 0
+    @std.Json(omit_empty) catalog_dirty: Option<u64> = .None
+    @std.Json(omit_empty) catalog_ahead: Option<u64> = .None
+    @std.Json(omit_empty) catalog_behind: Option<u64> = .None
+    @std.Json(omit_empty) overlay_dirty: Option<u64> = .None
+    @std.Json(omit_empty) overlay_ahead: Option<u64> = .None
+    @std.Json(omit_empty) overlay_behind: Option<u64> = .None
+    @std.Json(omit_empty) error: str = ""
+}
+
+@derive(std.Json)
+priv struct FleetResult { schema_version: u64 = 2, command_centers: Vec<MachineSummary> }
+
+pub fn valid_version(version: str) -> bool {
+    if version.is_empty() || version.len() > 64 || !std.text.is_ascii_alnum(version.byte(0)) { return false }
+    for i in 1..version.len() {
+        let b = version.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '.' | '_' | '+' | '-') { return false }
+    }
+    true
+}
+
+priv fn valid_commit(value: str) -> bool {
+    if value.is_empty() { return true }
+    if value.len() != 7 { return false }
+    for i in 0..7 {
+        let b = value.byte(i)
+        if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { return false }
+    }
+    true
+}
+
+priv fn git_output(git: str, move args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: git.clone(), args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000 }
+    let result = std.sys.run_bytes(cmd, std.sys.MAX_CAPTURE_BYTES) ?? return .None
+    if result.truncated || result.timed_out || !(result.status is .Code { code: 0 }) { return .None }
+    .Some(result.stdout)
+}
+
+priv struct Checkout {
+    commit: str = ""
+    dirty: Option<u64> = .None
+    ahead: Option<u64> = .None
+    behind: Option<u64> = .None
+}
+
+priv fn checkout(repo: str, path: str) -> Checkout needs { std.os.Libc, std.sys.Process } {
+    let state = Checkout {}
+    if repo.is_empty() { return state }
+    let git = look_path(path, "git") ?? return state
+    if git_output(git, ["-C", repo.clone(), "rev-parse", "HEAD"]) is .Some(head) && head.len() >= 7 {
+        let short = std.bytes.to_str_ascii(head.view_range(0, 7)) ?? ""
+        if valid_commit(short) { state.commit = short }
+    }
+    if git_output(git, ["--no-optional-locks", "-C", repo.clone(), "status", "--porcelain"]) is .Some(paths) {
+        state.dirty = .Some(std.bytes.count_byte(paths.view_of(), '\n'))
+    }
+    let counts = git_output(git, ["--no-optional-locks", "-C", repo.clone(), "rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) ?? return state
+    let parts = (std.bytes.to_str_ascii(counts.view_of()) ?? return state).split_whitespace()
+    if parts.len() == 2 {
+        let ahead = std.text.parse_u64(parts[0]) ?? return state
+        let behind = std.text.parse_u64(parts[1]) ?? return state
+        state.ahead = .Some(ahead)
+        state.behind = .Some(behind)
+    }
+    state
+}
+
+priv fn local_summary(paths: Roots, enrollment: Enrollment, version: str, env: Environment) -> MachineSummary
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, Security, Digest } fails { Diagnostic } {
+    let counts = configuration(paths, enrollment, env)?
+    let catalog = checkout(enrollment.repository_path, env.path)
+    let overlay = checkout(enrollment.overlay_path, env.path)
+    let healthy = doctor(version, .Some(counts)).healthy
+    MachineSummary {
+        name: enrollment.display_name.clone(), platform: host_platform(),
+        local: true, reachable: true, terran_version: version.clone(), healthy,
+        clean: counts.clean, held: counts.held, drifted: counts.drifted, blocked: counts.blocked, tools_missing: counts.tools_missing,
+        catalog_commit: catalog.commit, catalog_dirty: catalog.dirty, catalog_ahead: catalog.ahead, catalog_behind: catalog.behind,
+        overlay_commit: overlay.commit, overlay_dirty: overlay.dirty, overlay_ahead: overlay.ahead, overlay_behind: overlay.behind,
+    }
+}
+
+priv struct Reply { code: u8 = 255, data: Vec<u8> = [], timeout: bool = false }
+
+// SSH starts in the remote user's home. Never use the caller's path flavor
+// or search the peer's PATH for the executable.
+priv fn peer_binary(platform: str) -> str {
+    if platform == "windows" { ".local/bin/terran.exe" } else { ".local/bin/terran" }
+}
+
+// Only these two remote commands are allowed. Recheck the binding at the
+// process boundary, even when the caller already checked the full inventory.
+priv fn ssh(peer: Peer, summary: bool, timeout_ns: u64, path: str, cancelled: () -> bool) -> Reply
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
+    if timeout_ns == 0 || cancelled() { return Reply { timeout: true } }
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    if !terran.valid_platform(peer.platform) || !terran.report_id(peer.ssh) || !valid_user(peer.user) { return Reply {} }
+    let program = look_path(path, "ssh") ?? return Reply {}
+    let args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+    if !peer.user.is_empty() { args.push("-o"); args.push("User=${peer.user}") }
+    args.push(peer.ssh.clone())
+    args.push(peer_binary(peer.platform))
+    args.push("status")
+    args.push(if summary { "--summary" } else { "--local" })
+    args.push("--json")
+    let cmd = std.sys.Command { program, args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    if cancelled() || std.sys.Clock.now() >= deadline { return Reply { timeout: true } }
+    let child = std.sys.spawn_io(cmd, options) ?? return Reply {}
+    defer child.abort()
+    // Only wait for exit after EOF: wait_within drains open pipes into an
+    // internal buffer, bypassing the 1 MiB limit. Poll cancellation in both
+    // phases, even for a child that closed stdout and then hung.
+    let data = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let eof = false
+    let drain_until = deadline
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || cancelled() { return Reply { timeout: true } }
+        if now >= drain_until { return Reply {} }
+        let wait = if deadline - now < 25_000_000 { deadline - now } else { 25_000_000 }
+        if !eof {
+            // A descendant might still hold the pipe after ssh exits. Allow
+            // at most one more second to drain it, as in Go's WaitDelay.
+            if drain_until == deadline && (child.try_wait() ?? return Reply {}).is_some() {
+                drain_until = now.saturating_add(1_000_000_000)
+            }
+            chunk.clear()
+            let n = child.read_stdout_within(mut chunk, wait) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                std.sys.IoError { .. } => return Reply { timeout: cancelled() },
+            }
+            if n > (1 << 20) - data.len() { return Reply { code: 2 } }
+            data.push_bytes(chunk.view_of())
+            eof = n == 0
+            continue
+        }
+        let status = child.wait_within(wait) catch {
+            std.sys.IoError { kind, .. } => return Reply { timeout: kind is .TimedOut || cancelled() },
+        }
+        if status is .Some(exit) {
+            if cancelled() || std.sys.Clock.now() >= deadline { return Reply { timeout: true } }
+            let code = match exit { .Code { code } => code, _ => 2 }
+            return Reply { code, data: data.into_vec() }
+        }
+    }
+}
+
+priv fn ssh_failure(code: u8) -> str {
+    match code { 255 => "offline", 127 => "terran not found", _ => "incompatible terran" }
+}
+
+priv fn decode_summary(data: [u8], reporter: bool) -> Option<MachineSummary> {
+    let doc = std.json.Doc.parse_bytes(data) ?? return .None
+    let root = doc.root()
+    if !root.is_object() || !unique_keys(root) { return .None }
+    // The CLI accepts older Terran rows. The reporter cannot count an
+    // absent field as a measurement of zero, or accept an explicit null.
+    if reporter {
+        for key in ["clean", "healthy", "held", "drifted", "blocked", "tools_missing"] {
+            if root.get(key).is_none() { return .None }
+        }
+    }
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        if reporter && field.value.is_null() { return .None }
+        if field.value.is_number() && field.value.as_i64().is_none() { return .None }
+    }
+    let row = doc.decode<MachineSummary>() ?? return .None
+    if !valid_version(row.terran_version) || !valid_commit(row.catalog_commit) || !valid_commit(row.overlay_commit) { return .None }
+    .Some(row)
+}
+
+pub fn peer_configuration(peer: Peer, timeout_ns: u64, path: str, cancelled: () -> bool) -> (Configuration, str, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let reply = ssh(peer, true, if timeout_ns < SSH_TIMEOUT { timeout_ns } else { SSH_TIMEOUT }, path, cancelled)
+    if reply.timeout { return (Configuration {}, "", "timeout") }
+    if reply.code == 255 { return (Configuration {}, "", "unreachable") }
+    let incompatible = (Configuration {}, "", "incompatible_peer")
+    if reply.code != 0 { return incompatible }
+    let row = decode_summary(reply.data.view_of(), true) ?? return incompatible
+    if !row.local || !row.reachable || row.name != peer.name || row.platform != peer.platform || !row.error.is_empty()
+        || (row.clean && (row.drifted != 0 || row.blocked != 0)) { return incompatible }
+    let counts = Configuration { clean: row.clean, held: row.held, drifted: row.drifted, blocked: row.blocked, tools_missing: row.tools_missing }
+    (counts, row.terran_version, "")
+}
+
+priv fn single_line(value: str) -> str {
+    let text = ""
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { text.push(" ") } else { text.push_scalar(c) }
+    }
+    text
+}
+
+// Status and Failure are also local output types. At this input boundary
+// reject unknown keys at every level before re-encoding either shape.
+priv fn only_fields(node: std.json.DocNode, names: [str]) -> bool {
+    if !node.is_object() { return false }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if !names.any({ name => name == key }) { return false }
+    }
+    true
+}
+
+priv fn remote_error(reply: Reply) -> Option<Failure> {
+    if reply.code != 1 { return .None }
+    let doc = std.json.Doc.parse_bytes(reply.data.view_of()) ?? return .None
+    let root = doc.root()
+    if !unique_keys(root) || !only_fields(root, ["schema_version", "error"]) || root.get("schema_version").is_none() { return .None }
+    if !only_fields(root.get("error") ?? return .None, ["code", "message", "next"]) { return .None }
+    let envelope = doc.decode<Failure>() ?? return .None
+    let code = envelope.error.code
+    if envelope.schema_version != 2 || code.is_empty() || code.len() > 32 || !std.text.is_ascii_lower(code.byte(0)) { return .None }
+    for i in 1..code.len() {
+        if !std.text.is_ascii_lower(code.byte(i)) && code.byte(i) != '_' { return .None }
+    }
+    envelope.error.message = single_line(envelope.error.message)
+    envelope.error.next = single_line(envelope.error.next)
+    .Some(envelope)
+}
+
+priv fn remote_summary(peer: Peer, path: str) -> MachineSummary needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let reply = ssh(peer, true, SSH_TIMEOUT, path) { false }
+    let row = MachineSummary {}
+    if reply.code == 0 && decode_summary(reply.data.view_of(), false) is .Some(summary) {
+        row = summary
+        row.reachable = true
+        row.local = false
+        row.error = ""
+    } else if remote_error(reply) is .Some(envelope) {
+        row.error = "${envelope.error.code}: ${envelope.error.message}"
+    } else {
+        row.error = ssh_failure(reply.code)
+    }
+    row.name = peer.name.clone()
+    row.platform = peer.platform.clone()
+    row
+}
+
+priv fn decode_status(data: [u8]) -> Option<Status> {
+    let doc = std.json.Doc.parse_bytes(data) ?? return .None
+    let root = doc.root()
+    if !unique_keys(root) || !only_fields(root, ["schema_version", "clean", "items"]) { return .None }
+    let items = root.get("items") ?? return .None
+    if items.is_array() {
+        let elems = items.elems()
+        while elems.next(items) is .Some(item) {
+            if !only_fields(item, ["id", "kind", "skill", "target", "name", "status", "source", "destination", "detail"]) { return .None }
+        }
+    }
+    let status = doc.decode<Status>() ?? return .None
+    if status.schema_version != 2 { return .None }
+    .Some(status)
+}
+
+priv fn remote_status(peer: Peer, path: str) -> Output needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { Diagnostic } {
+    let reply = ssh(peer, false, SSH_TIMEOUT, path) { false }
+    if reply.code != 0 && !(reply.code == 1 && !reply.data.is_empty()) {
+        fail Diagnostic { code: "unreachable", message: "${peer.name}: ${ssh_failure(reply.code)}",
+            next: "check ssh access and that terran is installed at ~/${peer_binary(peer.platform)} on ${peer.name}" }
+    }
+    if decode_status(reply.data.view_of()) is .Some(status) { return Output { json: std.json.encode(status), code: reply.code } }
+    if remote_error(reply) is .Some(envelope) { return Output { json: std.json.encode(envelope), code: 1 } }
+    fail Diagnostic { code: "operational", message: "${peer.name}: incompatible terran", next: "install the same terran version on ${peer.name}" }
+}
+
+// Compare digit runs by significant length and then by bytes. A name can
+// contain more digits than will fit in a machine integer.
+priv fn natural_order(a: str, b: str) -> std.Ordering {
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        if std.text.is_ascii_digit(a.byte(i)) && std.text.is_ascii_digit(b.byte(j)) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let end_a = a.skip_bytes(i, std.text.is_ascii_digit)
+            let end_b = b.skip_bytes(j, std.text.is_ascii_digit)
+            if end_a - i != end_b - j { return (end_a - i).cmp(end_b - j) }
+            while i < end_a {
+                if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
+                i += 1
+                j += 1
+            }
+        } else {
+            if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
+            i += 1
+            j += 1
+        }
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+pub fn fleet(cmd: terran.Command, paths: Roots, enrollment: Enrollment, version: str) -> Output
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, Security, Digest, std.tasks.Tasks } fails { Diagnostic, Invalid } {
+    check_name(enrollment.display_name)?
+    let env = environment()
+    if cmd.op == "remote" {
+        if cmd.name == enrollment.display_name {
+            fail Diagnostic { code: "usage", message: "${cmd.name} is this machine; use terran status --local" }
+        }
+        for peer in inventory(enrollment.overlay_path)? {
+            if peer.name == cmd.name { return remote_status(peer, env.path)? }
+        }
+        fail Diagnostic { code: "usage", message: "unknown command center ${std.json.encode(cmd.name)}" }
+    }
+    let local = local_summary(paths, enrollment, version, env)?
+    if cmd.op == "summary" { return Output { json: std.json.encode(local) } }
+    let peers: Vec<Peer> = []
+    for peer in inventory(enrollment.overlay_path)? {
+        if peer.name != local.name { peers.push(peer.clone()) }
+    }
+    peers.sort_by { a, b => natural_order(a.name, b.name) }
+    let rows: Vec<MachineSummary> = [local]
+    let remotes = std.tasks.for_n_bounded(peers.len(), 16) { i => remote_summary(peers[i], env.path) }
+    rows.append_move(move remotes)
+    Output { json: std.json.encode(FleetResult { command_centers: rows }) }
+}
+
+test "fleet inventory checks all bindings and exact field names" {
+    let peer = r#"{"name":"cc2","platform":"linux","ssh":"CC-2.example_host","user":"_remote-2"}"#
+    let valid = "{\"schema_version\":1,\"command_centers\":[$peer]}"
+    assert decode_inventory(valid)?[0].user == "_remote-2"
+    assert peer_binary(decode_inventory(valid)?[0].platform) == ".local/bin/terran"
+    assert peer_binary(decode_inventory(valid.replace("linux", "windows"))?[0].platform) == ".local/bin/terran.exe"
+    for body in [valid.replace(peer, "$peer,$peer"), valid.replace("CC-2", "-bad"), valid.replace("_remote-2", "a@b"),
+        valid.replace("_remote-2", "2remote"), valid.replace("linux", "other"), valid.replace("cc2", " cc2"),
+        valid.replace("ssh", "SSH"), valid.replace("ssh", "ssh\":\"cc2\",\"\\u0073sh"), "$valid {}"] {
+        assert (try decode_inventory(body)).is_err()
+    }
+}
+
+test "fleet summary distinguishes explicit zero from missing evidence" {
+    let data = r#"{"terran_version":"1.0+dev","clean":true,"healthy":true,"held":0,"drifted":0,"blocked":0,"tools_missing":0,"catalog_dirty":0}"#
+    assert decode_summary(data, true).is_some()
+    let legacy = data.replace("\"tools_missing\":0,", "")
+    assert decode_summary(legacy, false).is_some() && decode_summary(legacy, true).is_none()
+    for body in [data.replace("1.0+dev", "bad/version"), data.replace("dirty\":0", "dirty\":-1"),
+        data.replace("dirty\":0", "dirty\":9223372036854775808"), data.replace("held", "unknown"),
+        data.replace("blocked", "held"), data.replace("held\":0", "held\":null")] {
+        assert decode_summary(body, false).is_none()
+    }
+}
+
+test "fleet remote status rejects unknown nested fields and trailing documents" {
+    let status = r#"{"schema_version":2,"clean":false,"items":[{"id":"skill/agents/a","kind":"skill","target":"agents","status":"drift","source":"/s","destination":"/d"}]}"#
+    assert decode_status(status).is_some()
+    assert decode_status(status.replace("target", "unknown")).is_none()
+    assert decode_status("$status {}").is_none()
+    assert single_line("first\nsecond\x1b[2J") == "first second [2J"
+}
+
+test "fleet sort compares arbitrarily long digit runs and resumes after ties" {
+    assert natural_order("cc2", "cc10") is .Less
+    assert natural_order("cc02", "cc2x") is .Less
+    assert natural_order("a000b9", "a0b10") is .Less
+    assert natural_order("cc999999999999999999999", "cc1000000000000000000000") is .Less
+}

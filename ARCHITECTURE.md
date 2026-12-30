@@ -1,13 +1,35 @@
 # Terran architecture
 
-**Native Go runs on each computer. An optional Laravel Go server coordinates
-the fleet.** A user should be able to review a change from Amp, confirm it
+**Terran builds two local Blood programs.** The optional Laravel Go server
+described below is a proposal, not a dependency. A user should be able to review a change from Amp, confirm it
 as the owner, then ask OpenCode which machines received it. Both agents read
 the same results. Each computer decides whether it can safely make the change.
 
 **Direction, not a release specification.** The principles below guide new
 work. The [README](README.md) and [security policy](SECURITY.md) describe the
-shipped CLI. This design adds no permissions and changes no approval rules.
+current CLI. This design adds no permissions and changes no approval rules.
+
+## How a local change reaches disk
+
+The [shared package](blood/package.blood) has no I/O capabilities. It classifies
+actions from explicit inputs. The [native package](blood/native/package.blood)
+reads the catalog, enrollment, destinations and previous receipt. Both binaries
+use that same view of the machine.
+
+1. [Plan](blood/native/plan.blood) binds the selected actions and their inputs to
+   a digest. Planning never creates a destination or an ownership record.
+2. [Apply](blood/native/apply.blood) takes the state lock and plans again.
+   A stale `--expect` digest stops the write. A collision needs a decision;
+   a drifted managed item needs repair.
+3. [Publication](blood/native/publish.blood) stages the approved changes and
+   uses exclusive moves to avoid replacing a competing writer's file. If a
+   change fails before the [receipt commits](blood/native/write.blood), apply
+   rolls back in reverse order where file identities still match.
+
+The [stdio adapter](blood/native/stdio.blood) exposes `fleet_status` only.
+It can refresh [observation history](blood/native/history.blood) without
+acquiring permission to apply a plan. Go appears in the optional Linux project
+preflight as a tool inspected on the host, never as a Terran build dependency.
 
 The [domain model](DOMAIN.md) defines how Terran identifies machines, judges
 readiness and tracks changes and jobs across agents.
@@ -47,32 +69,23 @@ to an always-on machine later. Never maintain two writable rosters.
 
 ### The dependency points from the server to the core
 
-Keep the root [Go module](go.mod) dependency-free. Put the proposed
-`terran-server` build in a nested `server/` module with the parent module's
-path plus `/server`. It imports only the shared, standard-library Go packages
-for versioned messages, scope, evidence and placement. Keep local filesystem
-operations in `internal/terran`. Neither the CLI nor shared code imports the
-server, ORM models, queue types or HTTP framework. Share code at build time;
-exchange typed messages at runtime. A database migration cannot change a
-device's catalog, enrollment or receipt format.
-
-[Laravel Go v0.4.0](https://github.com/laravel/go-framework/blob/v0.4.0/go.mod)
-requires Go 1.27. The client currently targets Go 1.24. Pin the beta and its
-toolchain separately. Test and release the two modules independently: a root
-`go test ./...` will skip the nested module. Check that a clean client build
-without a Go workspace downloads no server dependencies. Run cross-version
-contract tests before rolling out either binary.
+Keep the proposed `terran-server` in a separate module with its own toolchain.
+The [Blood workspace](blood/workspace.blood) builds without server dependencies.
+Exchange versioned messages for scope, evidence and placement. Test both sides
+against the same examples before rolling out either binary. A database migration
+cannot change a device's catalog, enrollment or receipt format.
 
 ### One core serves multiple agents
 
-The dependency-free Go engine in [`internal/terran`](internal/terran) already
-plans and applies fixed targets. [`cmd/terran`](cmd/terran) handles CLI input
-and presentation. The CLI and [MCP adapter](cmd/terran-mcp) call the same Go
-engine. Neither parses the other's human-readable output.
+The [CLI](blood/native/main.blood) and [MCP adapter](blood/native/server.blood)
+share [Blood rules](blood/) for catalog validation, planning and assessment.
+Only the [native package](blood/native/) has access to files and processes.
+The CLI owns writes to managed destinations and receipts. MCP can update
+private observations. Neither parses the other's human-readable output.
 
 | Boundary | Responsibility | What stays outside it |
 | --- | --- | --- |
-| Shared native Go rules | Evaluate visibility, requirements, freshness and placement using explicit inputs | Database access, networking, model prompts and file writes |
+| Shared native Blood rules | Evaluate visibility, requirements, freshness and placement using explicit inputs | Database access, networking, model prompts and file writes |
 | Native client and daemon | Hold installation keys, initiate Connect, check local policy, observe and verify locally. Only the target engine plans and applies. | Shared roster authority, queue workers and inbound shell access |
 | Laravel Go server | Authenticate callers, enforce grants, store fleet records, route live checks and coordinate approved releases | Device keys, catalog contents, destination paths, receipts and authority to approve its own proposals |
 | Connect protocol | Pair installations and carry bounded requests and observations over authenticated channels | General network forwarding, shared login keys and implicit permission to run jobs |
@@ -131,7 +144,7 @@ required version or authorization semantics are missing.
 | “Run these tests on the workstation now.” | The provider's job reference, target, source revision and outcome | Do not queue or substitute. If contact was lost after dispatch, check the original job before retrying. |
 
 **Private inventory describes machines, not access.** A stable roster ID can
-precede enrollment. Bind the [`CommandCenterID`](internal/terran/types.go)
+precede enrollment. Bind the [`command_center_id`](blood/native/state.blood)
 explicitly. Neither ID proves possession of a paired installation's key.
 Keep personal rosters and provider choices out of the public catalog.
 
@@ -147,7 +160,7 @@ each plan and obtains [explicit approval](README.md#agent-guide). Any future
 automatic sync needs a separate opt-in and a verifiable release binding exact
 catalog and optional overlay revisions, profile, device IDs and allowed items.
 The device checks freshness and scope, builds its own plan and rechecks it
-under the [apply lock](internal/terran/plan.go). A plan digest detects a
+under the [apply lock](blood/native/apply.blood). A plan digest detects a
 changed plan; it cannot authorize a release. Only approved creates and updates
 would be eligible. Drift, collisions, ownership transfers and access changes
 still need a decision. Report outcomes per device, never as a fleet transaction.
@@ -230,15 +243,15 @@ is unavailable. A simulation cannot establish that a real runner can connect.
 
 **Available in 0.5:** the [local adapter](README.md#read-only-mcp-adapter)
 inspects its host, reads scoped legacy summaries and checks a reviewed Go
-project on the local host. The [placement tests](internal/terran/report_test.go)
-simulate several native observers. A hosted runner read and live readiness
+project on the local host. The [placement rules](blood/assess.blood)
+require complete, current evidence. A hosted runner read and live readiness
 across computers still need an authorized connection.
 
 ### 1. Inspect this computer before enrollment
 
-The [local reporter](internal/terran/report.go) returns the execution host's OS,
+The [local reporter](blood/native/report.blood) returns the execution host's OS,
 architecture, Terran version, enrollment state and permitted configuration
-counts. A refresh uses one [status classification](internal/terran/status.go).
+counts. A refresh uses one [status classification](blood/native/doctor.blood).
 `LocalSummary` passes the same counts to diagnostics so a second plan cannot
 describe a different moment. Diagnostic messages stay local.
 
@@ -251,8 +264,8 @@ error, never an invitation to enroll. No peer contacts or setup writes.
 
 Expose only `fleet_status` over local stdio MCP. Start with the local view
 and `refresh`. Reject unsupported selections and tasks rather than ignoring
-them. Leave [CLI output](cmd/terran/fleet.go), strict SSH summaries, inventory,
-catalogs and receipts unchanged. Keep policy in Go, outside agent instructions.
+them. Leave [CLI output](blood/render.blood), strict SSH summaries, inventory,
+catalogs and receipts unchanged. Keep policy in Blood, outside agent instructions.
 
 **Pass when** local Amp CLI and OpenCode agree on the same evidence and
 reasons. An orb-local result describes only the orb. Without an authorized
@@ -262,7 +275,7 @@ Consider a native plugin only if routing still takes extra turns.
 
 ### 3. Check one task across a permitted fleet
 
-Add explicit roster IDs and optional mappings to [legacy peers](internal/terran/fleet.go).
+Add explicit roster IDs and optional mappings to [legacy peers](blood/native/fleet.blood).
 Resolve visibility and validate the entire request before reading history or
 probing. Reuse individual collectors. `FleetStatus` requires a successful local
 summary and contacts every listed peer. Legacy names establish a configured
@@ -304,7 +317,7 @@ exceptions in the fleet and provisioning skills. Keep explicit approval as
 the default. A plan digest detects changes and cannot grant permission.
 
 The current `--target` selects a harness group. Enforce the approved item
-scope inside [planning, locked apply and receipt construction](internal/terran/plan.go).
+scope inside [planning, locked apply and receipt construction](blood/native/apply.blood).
 An approved skill must never pull in a second pending skill from that group.
 Then try one opt-in release on one machine before adding a sleeping peer.
 

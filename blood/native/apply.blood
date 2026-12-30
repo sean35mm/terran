@@ -1,0 +1,383 @@
+namespace native
+
+@derive(std.Json)
+priv struct Forgotten {
+    schema_version: u64 = 2, id: str, receipt: bool, held: bool,
+    @std.Json(omit_empty) backup: str = "",
+}
+
+priv fn forget(id: str, paths: Roots, state: std.os.DirFd, lock: std.os.Fd, move enrollment: Enrollment,
+    previous: Option<std.bytes.Bytes>, move prior: Snapshot) -> Output
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, Security } fails { Diagnostic, Invalid } {
+    let receipt = prior.receipt
+    if !receipt.primary.is_empty() && (receipt.primary != enrollment.repository_id || receipt.path != enrollment.repository_path) {
+        fail Diagnostic { code: "repository_mismatch", message: "receipt repository differs from enrollment" }
+    }
+    let removed = receipt.entries.remove(id)
+    let held = enrollment.holds.contains(id)
+    let result = Forgotten { id: id.clone(), receipt: removed.is_some(), held }
+    if removed is .Some(entry) {
+        result.backup = entry.backup.clone()
+        let _ = publish_receipt(paths, state, lock, encode_receipt(receipt)?, prior.bytes)?
+    } else if !held {
+        fail Diagnostic { code: "unknown_item", message: "unknown item ${std.json.encode(id)}",
+            next: "run terran plan --json to list item ids; forget only drops receipt-owned or held items" }
+    }
+    if held {
+        enrollment.holds.retain { item => item != id }
+        write_enrollment(paths, state, lock, enrollment, previous, .None) catch {
+            Invalid { message } if result.receipt => fail Diagnostic { code: "partial_apply", next: "run terran unhold $id",
+                message: "receipt entry for $id was dropped but its hold was not released: $message" },
+            _ => ?,
+        }
+    }
+    Output { json: std.json.encode(result) }
+}
+
+priv fn backup_path(paths: Roots, a: Action) -> str {
+    let leaf = if a.kind is "file" | "skill" { a.id } else { a.target }
+    std.path.join(paths.state, "terran/backups/$leaf/original")
+}
+
+priv fn replaceable(paths: Roots, a: Action, result: Plan) needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let desired = result.desired.get(a.id) ?? fail Invalid { message: "catalog source changed" }
+    let _ = resolve_destination(paths, a.destination)?
+    if a.kind != "skill" && quarantine(parent_of(a.destination)) is .Some(message) { fail Invalid { message } }
+    check_parent(a.destination)?
+    if a.kind == "json-keys" {
+        if a.reason != "key exists with a different value" { fail Invalid { message: a.reason.clone() } }
+        return
+    }
+    let backup = backup_path(paths, a)
+    check_backup(paths, backup)?
+    let changed = Invalid { message: "collision changed during apply" }
+    let st = metadata(a.destination)? ?? fail changed
+    if a.kind == "skill" {
+        if !(st.kind is .Dir | .Symlink) { fail Invalid { message: "destination is not a directory or symlink" } }
+        if metadata(backup)?.is_some() { fail Invalid { message: "a skill backup already exists at $backup" } }
+        let base = metadata(existing_parent(backup)?)? ?? fail changed
+        if st.dev != base.dev { fail Invalid { message: "the backup directory is on another filesystem" } }
+        return
+    }
+    let data = read_trusted(a.destination, "managed-file collision", 4 << 20, false)? ?? fail changed
+    let hash = sha(data.view_of())?
+    if hash == desired { fail Invalid { message: "destination already matches the catalog" } }
+    if read_trusted(backup, "unreferenced instruction backup", 4 << 20, true)? is .Some(saved) && sha(saved.view_of())? != hash {
+        fail Invalid { message: "an unreferenced backup with different content exists at $backup" }
+    }
+}
+
+priv fn decisions(cmd: terran.Command, paths: Roots, mut result: Plan) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Diagnostic } {
+    if !cmd.expect.is_empty() && cmd.expect != result.digest {
+        fail Diagnostic { code: "plan_changed", message: "plan digest ${result.digest} does not match the expected digest",
+            next: "run terran plan --json again and review" }
+    }
+    let ids = cmd.decisions.keys()
+    ids.sort()
+    for id in ids {
+        if !result.collisions.contains(id) {
+            fail Diagnostic { code: "usage", message: "$id is not a blocked_collision in the current plan" }
+        }
+    }
+    let kept: Vec<str> = []
+    for i in 0..result.actions.len() {
+        let a = result.actions[i]
+        let choice = cmd.decisions.get(a.id) ?? continue
+        if choice == "replace" {
+            replaceable(paths, a, result) catch { Invalid { message } => {
+                result.actions[i].reason = "replace not possible: $message"
+                continue
+            } }
+        } else { kept.push(a.id.clone()) }
+        let decision = terran.collision_action(a.kind, choice)
+        result.actions[i].action = decision.action
+        result.actions[i].reason = decision.reason
+    }
+    kept
+}
+
+priv fn revalidate(paths: Roots, enrollment: Enrollment, expected: Vec<Catalog>)
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let changed = Invalid { message: "catalog changed during apply" }
+    let current = load_catalogs(paths, enrollment) ?? fail changed
+    if current.len() != expected.len() { fail changed }
+    for i in 0..expected.len() {
+        let old = expected[i]
+        let fresh = current[i]
+        if old.repository != fresh.repository || old.fingerprint != fresh.fingerprint || old.items.len() != fresh.items.len() { fail changed }
+        for j in 0..old.items.len() {
+            if fresh.items[j].source != old.items[j].source || fresh.items[j].hash != old.items[j].hash { fail changed }
+        }
+        for key in old.settings_hashes.keys_view() {
+            if (old.settings_hashes.get(key) ?? fail changed) != (fresh.settings_hashes.get(key) ?? fail changed) { fail changed }
+        }
+    }
+}
+
+priv fn mode_for(target: str) -> u32 {
+    match target {
+        "claude-hook" => 0o755,
+        "opencode-config" | "naru-runtime" | "opencode-settings" | "ssh-config" | "ssh-authorized-keys" => 0o600,
+        _ => 0o644,
+    }
+}
+
+// Start with the previous receipt. Only selected actions may change it, so
+// holds and target filters cannot erase a backup or its original metadata.
+priv fn entry_for(a: Action, old: ReceiptEntry, hash: str, now: str) -> ReceiptEntry {
+    let entry = old.clone()
+    entry.kind = a.kind.clone()
+    entry.target = a.target.clone()
+    entry.catalog = a.catalog.clone()
+    entry.name = if a.kind == "skill" { a.skill.clone() } else { a.name.clone() }
+    entry.applied_hash = hash.clone()
+    entry.applied_at = now.clone()
+    entry.build = VERSION
+    if entry.origin.is_empty() {
+        entry.origin = if a.action == "adopt" || (a.action == "replace" && a.kind != "skill") { "adopted" } else { "created" }
+    }
+    if a.kind != "json-keys" {
+        entry.strategy = "copy"
+        entry.destination = a.destination.clone()
+        entry.source = a.source.clone()
+        if a.kind != "skill" { entry.source_hash = hash.clone() }
+    }
+    entry
+}
+
+priv fn prepare_leaf(paths: Roots, result: Plan, index: u64, now: str, mut receipt: Receipt, mut changes: Vec<Change>)
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid } {
+    let a = result.actions[index]
+    let old = receipt.entries.remove(a.id) ?? ReceiptEntry {}
+    let skill = a.kind == "skill"
+    if a.action == "release" && !skill { return }
+    let path = a.destination
+    let changed = Invalid { message: "$path changed during apply" }
+    let hash = result.desired.get(a.id) ?? ""
+    let entry = entry_for(a, old, hash, now)
+    let change = Change { index, path: path.clone(), source: a.source.clone(), hash: hash.clone(), skill, mode: mode_for(a.target) }
+    let _ = resolve_destination(paths, path)?
+    if a.action == "create" {
+        if metadata(path)?.is_some() { fail changed }
+    } else {
+        check_parent(path)?
+        let info = metadata(path)? ?? fail changed
+        let mode = if std.os.windows() { change.mode } else { (info.mode & 0o777).to_u32() }
+        if !skill && !(info.kind is .File) { fail changed }
+        if a.target == "claude-hook" && a.action != "replace" && mode != 0o755 { fail changed }
+        if skill && !(info.kind is .Dir) && !(info.kind is .Symlink && (old.strategy == "symlink" || a.action == "replace")) { fail changed }
+        let before = old.applied_hash.clone()
+        if a.action == "replace" {
+            before = result.collisions.get(a.id) ?? fail changed
+            if skill { change.skill_backup = backup_path(paths, a) }
+        } else if a.action is "noop" | "adopt" | "release" || (a.action == "update" && a.reason.starts_with("recover interrupted apply"))
+            || a.reason == "destination already matches catalog; record it" {
+            if a.action != "release" { before = hash.clone() }
+            change.check_only = true
+        } else if skill && old.strategy == "symlink" {
+            if !(info.kind is .Symlink) || !legacy_link(path, old.source) { fail changed }
+            before = content_hash(path)?
+        }
+        let identity = Identity { info, hash: before.clone(), collision: skill && a.action == "replace" }
+        verify(path, identity)?
+        change.before = .Some(identity)
+        if a.kind == "instruction" { change.mode = mode }
+        if !skill && (a.action is "adopt" | "replace") {
+            let backup = backup_path(paths, a)
+            check_backup(paths, backup)?
+            entry.backup = backup.clone()
+            entry.original_hash = before.clone()
+            entry.original_mode = mode.to_u64()
+            let save = Change { index, path: backup.clone(), source: path.clone(), backup: true, hash: before.clone(), mode: 0o600 }
+            if metadata(backup)? is .Some(st) {
+                if !(st.kind is .File) || !private_backup(backup, st) { fail changed }
+                let saved = Identity { info: st, hash: before.clone() }
+                verify(backup, saved)?
+                save.before = .Some(saved)
+                save.check_only = true
+            }
+            changes.push(move save)
+        }
+        if a.action == "restore" {
+            check_backup(paths, old.backup)?
+            let st = metadata(old.backup)? ?? fail changed
+            if !(st.kind is .File) || !private_backup(old.backup, st) { fail changed }
+            let saved = Identity { info: st, hash: old.original_hash.clone() }
+            verify(old.backup, saved)?
+            changes.push(Change { index, path: old.backup.clone(), before: .Some(saved), backup: true, check_only: true })
+            change.source = old.backup.clone()
+            change.mode = old.original_mode.to_u32()
+            change.hash = old.original_hash.clone()
+        }
+    }
+    if !hash.is_empty() { receipt.entries.insert(a.id.clone(), move entry) }
+    changes.push(move change)
+}
+
+// All changes for a settings target share a single read, publication and
+// rollback. Never round-trip an unowned number through a floating point type.
+priv fn prepare_settings(result: Plan, catalogs: Vec<Catalog>, index: u64, now: str, mut receipt: Receipt) -> Change
+    needs { std.sys.Fs, std.os.Libc, Security, Digest } fails { Invalid, Diagnostic } {
+    let first = result.actions[index]
+    let path = first.destination
+    let changed = Diagnostic { code: "plan_changed", message: "$path changed since it was planned", next: "run terran plan again" }
+    let invalid = Invalid { message: "invalid settings for ${first.target}" }
+    let change = Change { index, path: path.clone(), mode: mode_for(first.target), check_only: true }
+    let expected = result.files.get(first.target) ?? fail changed
+    let raw = Map.new<str, str>()
+    if read_trusted(path, "settings file", 4 << 20, false)? is .Some(data) {
+        if sha(data.view_of())? != expected { fail changed }
+        let info = metadata(path)? ?? fail changed
+        if !(info.kind is .File) { fail changed }
+        change.before = .Some(Identity { info, hash: expected })
+        if !std.os.windows() { change.mode = (info.mode & 0o777).to_u32() }
+        raw = key_values(data.view_of(), true)?
+    } else if !expected.is_empty() { fail changed }
+    let values = Map.new<str, str>()
+    let loaded = false
+    for a in result.actions {
+        if a.kind != "json-keys" || a.target != first.target || (a.action is "held" | "excluded") { continue }
+        let old = receipt.entries.remove(a.id) ?? ReceiptEntry {}
+        if a.action == "release" { continue }
+        if a.action is "remove" | "restore" {
+            if a.action == "remove" { let _ = raw.remove(a.name) }
+            else { raw.insert(a.name.clone(), old.original_value.clone()) }
+            change.check_only = false
+            continue
+        }
+        let hash = result.desired.get(a.id) ?? fail invalid
+        let entry = entry_for(a, old, hash, now)
+        if a.action is "replace" | "adopt" { entry.original_value = raw.get(a.name) ?? fail changed }
+        receipt.entries.insert(a.id.clone(), move entry)
+        if a.action is "adopt" | "noop" || a.reason == "destination already matches catalog; record it" { continue }
+        if !loaded {
+            let source = read_trusted(a.source, "settings source", 1 << 20, false)? ?? fail invalid
+            let i = catalogs.find_index { c => c.id == a.catalog } ?? fail invalid
+            if sha(source.view_of())? != (catalogs[i].settings_hashes.get(a.target) ?? fail invalid) { fail changed }
+            values = key_values(source.view_of(), false)?
+            loaded = true
+        }
+        let value = values.get(a.name) ?? fail invalid
+        if sha(value)? != hash { fail changed }
+        raw.insert(a.name.clone(), value)
+        change.check_only = false
+    }
+    if !change.check_only {
+        let out = std.json.Writer.new()
+        out.begin_object()
+        let names = raw.keys()
+        names.sort()
+        for name in names { out.field_raw(name, raw.get(name) ?? fail invalid) ?? fail invalid }
+        out.end_object()
+        let pretty = std.json.format_pretty_with(out.finish(), std.json.PrettyOptions { max_output: 4 << 20 }) ?? fail invalid
+        change.text = "$pretty\n"
+        if change.text.len() > 4 << 20 { fail invalid }
+        change.hash = sha(change.text)?
+    }
+    change
+}
+
+priv fn warning(mut a: Action, message: str) {
+    if !a.reason.is_empty() { a.reason.push("; ") }
+    a.reason.push(message)
+}
+
+pub fn transaction(cmd: terran.Command, paths: Roots) -> Output
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, Security, Digest, Publish } fails { Invalid, Diagnostic } {
+    let state = private_dir(paths.state)?
+    defer state.close_quiet()
+    let lock = lock_state(state, paths.state)?
+    defer std.os.close_quiet(move lock)
+    let previous = config_bytes(paths, cmd.op)?
+    let enrollment = enrollment_from(previous)?
+    if cmd.op == "forget" {
+        let prior = snapshot(paths, enrollment)?
+        return forget(cmd.name, paths, state, lock, move enrollment, previous, move prior)?
+    }
+    let catalogs = load_catalogs(paths, enrollment)?
+    let prior = snapshot(paths, enrollment)?
+    let result = plan(cmd, paths, catalogs, prior.receipt, enrollment.holds)?
+    let kept = decisions(cmd, paths, mut result)?
+    if result.actions.any({ a => a.action is "blocked_drift" | "blocked_collision" }) { return plan_output(cmd.op, move result) }
+    let receipt = Receipt { primary: enrollment.repository_id.clone(), path: enrollment.repository_path.clone(),
+        version: catalogs[0].version.clone(), fingerprint: result.fingerprint.clone(), entries: prior.receipt.entries }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let changes: Vec<Change> = []
+    let settings = Set.new<str>()
+    for phase in 0..3 {
+        for index in 0..result.actions.len() {
+            let a = result.actions[index]
+            if a.action is "held" | "excluded" { continue }
+            if a.kind == "json-keys" {
+                if phase == 2 && settings.insert(a.target.clone()) {
+                    changes.push(prepare_settings(result, catalogs, index, now, mut receipt)?)
+                }
+            } else if phase == (if a.kind == "skill" { 0 } else { 1 }) {
+                prepare_leaf(paths, result, index, now, mut receipt, mut changes)?
+            }
+        }
+    }
+    let data = encode_receipt(receipt)?
+    revalidate(paths, enrollment, catalogs)?
+    // SIG_IGN, as on both supported Unix platforms. Restore prior handlers
+    // only after rollback or commit, including the post-commit keep holds.
+    let hup = if std.os.target() is .Windows { 0u64 } else { Publish.signal(1, 1) }
+    let interrupt = if std.os.target() is .Windows { 0u64 } else { Publish.signal(2, 1) }
+    let term = if std.os.target() is .Windows { 0u64 } else { Publish.signal(15, 1) }
+    if std.os.target() is .Windows && Publish.console(0, 1) == 0 { fail Invalid { message: "cannot hold interrupts" } }
+    defer {
+        if std.os.target() is .Windows { let _ = Publish.console(0, 0) } else {
+            let _ = Publish.signal(1, hup)
+            let _ = Publish.signal(2, interrupt)
+            let _ = Publish.signal(15, term)
+        }
+    }
+    if hup == std.u64.MAX || interrupt == std.u64.MAX || term == std.u64.MAX { fail Invalid { message: "cannot hold interrupts" } }
+    let created: Vec<CreatedDir> = []
+    let note = try {
+        for i in 0..changes.len() { install(paths, mut changes[i], mut created)? }
+        revalidate(paths, enrollment, catalogs)?
+        for change in changes { verify_change(paths, change)? }
+        unchanged(std.path.join(paths.config, "terran/config.json"), previous, 1 << 20)?
+        publish_receipt(paths, state, lock, data, prior.bytes)?
+    } catch {
+        Invalid { message } => {
+            let moved = for change in changes {
+                if result.actions[change.index].kind != "json-keys" { continue }
+                // An earlier failure may have left a new settings file's parents uncreated.
+                if change.before.is_none() && change.installed.is_none() && (try metadata(change.path)) is .Ok(.None) { continue }
+                if (try verify_change(paths, change)).is_err() { break true }
+            } else { false }
+            let detail = "$message${rollback(changes, created)}"
+            if moved { fail Diagnostic { code: "plan_changed", message: detail, next: "run terran plan again" } }
+            fail Invalid { message: detail }
+        },
+        // A Diagnostic here is an indeterminate post-rename commit, not a
+        // pre-commit failure. Do not roll back under a possibly new receipt.
+        _ => ?,
+    }
+    if !note.is_empty() && !result.actions.is_empty() { warning(mut result.actions[0], note) }
+    for change in changes {
+        let i = change.index
+        try {
+            cleanup(change)?
+            if change.backup && result.actions[i].action == "restore" && change.before is .Some(saved)
+                && !receipt.entries.values_view().any({ e => e.backup == change.path }) {
+                // As for rollback, quarantine before deleting a known inode.
+                check_backup(paths, change.path)?
+                undo(Change { index: i, path: change.path.clone(), installed: .Some(saved.clone()) })?
+            }
+        } catch { Invalid { message } => warning(mut result.actions[i], "cleanup warning: $message") }
+    }
+    if !kept.is_empty() {
+        for id in kept { enrollment.holds.push(id.clone()) }
+        enrollment.holds.sort()
+        write_enrollment(paths, state, lock, enrollment, previous, .None) catch {
+            Invalid { message } => fail Diagnostic { code: "partial_apply",
+                message: "apply was committed but holds for ${std.text.join(kept, ", ")} were not saved: $message",
+                next: "run terran hold ITEM_ID for each kept item, then terran plan" },
+        }
+    }
+    plan_output(cmd.op, move result)
+}

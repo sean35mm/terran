@@ -6,9 +6,15 @@
 
 Terran turns trusted local catalogs into a **Command Center**: a machine where AI
 coding harnesses (Claude Code, Codex, OpenCode, T3) share the same skills,
-instructions, configs, and tool list. One small, dependency-free Go CLI plans,
+instructions, configs, and tool list. One native Blood CLI plans,
 applies, and audits it, with receipts, drift detection, and collision
 protection.
+
+**Which build should I use?** [v0.5.1](#verified-release-installer) is the
+published Go release for macOS and Linux. This branch builds the CLI and MCP
+server in Blood, with no Go toolchain or runtime required. To try the rewrite,
+use the [macOS or Linux source build](#source-build) or the
+[Windows x64 preview](#windows-x64-preview).
 
 **Setting up a computer?** Start with [BOOTSTRAP.md](BOOTSTRAP.md). In a
 local agent or an Amp runner on that computer, say:
@@ -20,7 +26,7 @@ if you don't use a private catalog. The agent proposes a version and asks for
 approval. You handle sign-ins. For other tasks, see the [Agent guide](#agent-guide).
 
 The [architecture and design principles](ARCHITECTURE.md) describe where
-Terran is headed: a native Go client and an optional Laravel Go server for
+Terran is headed: a native Blood client and an optional Laravel Go server for
 shared fleets. The [read-only MCP adapter](#read-only-mcp-adapter) runs locally
 in Amp CLI or OpenCode, even before enrollment. Terran 0.5 includes it.
 
@@ -92,6 +98,9 @@ Agent skills in this catalog carry the detailed workflows:
 `terran-mcp` nor registers it with any client. To opt in, add the matching
 fragment below to your local client settings, replacing `<binary>` with the
 absolute path to `terran-mcp` (expand `$HOME/.local/bin/terran-mcp` first).
+On Windows, use the full path to `terran-mcp.exe`. Run
+`(Resolve-Path .\bin\terran-mcp.exe).Path | ConvertTo-Json` from the build
+directory to get a quoted JSON string with the backslashes escaped.
 Preserve other entries. Do not edit a Terran-owned file or key directly.
 
 Amp CLI (`settings.json`):
@@ -118,7 +127,7 @@ after updating binaries so it picks up the new adapter.
 | `{}` | Read visible inventory and dated history without probing devices. |
 | `{"refresh":true}` | Count holds, drift, collisions and missing catalog tools. A clean machine can have holds or missing tools. |
 | `{"device_ids":["desk"],"refresh":true}` | Check only that roster ID. Omit the list for all visible devices. `[]` selects none. |
-| `{"refresh":true,"requirements":[{"capability":"environment.os","equals":"linux"}]}` | Check the execution OS (`linux` or `darwin`) without recommending a machine. |
+| `{"refresh":true,"requirements":[{"capability":"environment.os","equals":"linux"}]}` | Check the execution OS (`linux`, `darwin`, or `windows`) without recommending a machine. |
 
 ### Opt in to fleet reads and project checks
 
@@ -491,11 +500,10 @@ reports the matching status.
 
 ## Bootstrapping a machine without Terran
 
-Follow [BOOTSTRAP.md](BOOTSTRAP.md) before installing anything. The
-[provisioning skill](skills/terran-provision/SKILL.md) works straight from
-the repository, including when the machine already has some tools installed.
-The binary and catalog are separate: use the [verified installer](#verified-release-installer)
-for the approved release and enroll the reviewed catalog checkout.
+Follow [BOOTSTRAP.md](BOOTSTRAP.md) before installing anything. On macOS and
+Linux, the [provisioning skill](skills/terran-provision/SKILL.md) works straight
+from the repository. On Windows, use the [PowerShell instructions](#windows-x64-preview).
+Installing the binaries and enrolling a reviewed catalog are separate steps.
 
 ## For humans
 
@@ -509,6 +517,10 @@ Command Centers?”
 A Command Center is one enrolled machine: a trusted local catalog repository
 (plus an optional private overlay) and a private receipt describing what Terran
 owns.
+
+On Windows, read `~` and `$HOME` below as `USERPROFILE`. Numeric permission
+modes and executable bits apply to Unix. Windows checks [access control
+lists](#windows-x64-preview) and inherits permissions from the destination.
 
 | Kind | Source | Destination | How it is kept |
 | --- | --- | --- | --- |
@@ -528,8 +540,8 @@ Terran copies whole instruction and config files without merging them. New
 config and settings files are private where the target demands it (OpenCode
 and Naru configs are mode 0600).
 
-Skills are copies too. Terran writes each skill directory with normalized modes
-(0755 directories and executables, 0644 other files) and records its tree hash:
+Skills are copies too. On Unix, Terran normalizes modes to 0755 for directories
+and executables and 0644 for other files. Terran records a tree hash:
 sha256 over one `<type>\0<path>\0<mode>\0<content sha256>` line per entry. A
 live symlink would let a `git checkout` or an edit in the catalog change what
 every harness loads without a plan anyone reviewed; a copy changes only when you
@@ -541,7 +553,7 @@ every skill as it was. A copy that was edited, lost a file, or changed an
 executable bit is `blocked_drift`. An existing directory identical to the
 source is adopted, and released (kept) if the skill later leaves the catalog.
 Skill sources may contain only regular files and directories: at most 2000
-entries and 32 MiB per skill. Every source file and directory must be
+entries and 32 MiB per skill. On Unix every source file and directory must be
 world-readable (a private one is `manifest_invalid`), so a copy never widens the
 permissions of a private file.
 
@@ -551,8 +563,8 @@ that apply replaces every exact receipt-owned link with an identical copy. A
 legacy link that no longer points at its source is `blocked_drift`.
 
 Terran does not manage secrets, packages beyond declaring required tools,
-shell profiles, MCP server processes, remote clone/fetch, services, a daemon, or
-Windows. The `terran-provision` skill handles those steps with the user's
+shell profiles, MCP server processes, remote clone/fetch, services, or a
+daemon. The `terran-provision` skill handles setup with the user's
 approval. Naru is installed separately from
 <https://github.com/sean35mm/naru-opencode>; Terran does not install or
 upgrade it.
@@ -614,7 +626,7 @@ manifests are still read and upgraded in memory):
   `release` for it after the switch: Terran keeps the file and stops owning it
   as a whole.
 - `tools`: names matching `^[a-z0-9][a-z0-9._-]{0,63}$`.
-- Any entry may carry `platforms` (`darwin`, `linux`). Without it the entry
+- Any entry may carry `platforms` (`darwin`, `linux`, `windows`). Without it the entry
   applies everywhere; on another platform it plans as `excluded`. Adding
   `platforms` to an item a machine already owns does not exclude it there: that
   machine plans `remove` (or `restore`, or `release` for an adopted settings
@@ -657,11 +669,11 @@ The overlay may also carry `command-centers.json` at its root, which powers
 ```
 
 `name` is the unique display name (the value passed to `terran enroll --name`).
-`platform` is `darwin` or `linux`. `ssh` is a host alias matching
+`platform` is `darwin`, `linux`, or `windows`. `ssh` is a host alias matching
 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. `user` (optional) is the login name on that
 machine when it differs; `terran status` passes it to ssh. Using the Tailscale machine name as both
 the Command Center name and the SSH alias is the simplest arrangement. Each
-listed machine must have Terran installed at `~/.local/bin/terran` and
+listed machine must have Terran installed at `~/.local/bin/terran` (`terran.exe` on Windows) and
 key-based (non-interactive) SSH access from the machine running `terran status`.
 The `ccN` naming is a convention; choose any names.
 
@@ -674,16 +686,72 @@ them in sync with `command-centers.json`.
 
 ## Platforms and prerequisites
 
-Supported: macOS (Darwin) and Linux (including Omarchy), amd64 and arm64. A
-source build needs Go 1.24 or newer. Git is needed to acquire and update
+Supported: macOS (Darwin) and Linux (including Omarchy), amd64 and arm64.
+Native Windows 10/11 x64 is an [experimental preview](#windows-x64-preview).
+The Blood binaries use system libraries: glibc and OpenSSL 3 (`libcrypto.so.3`)
+on Linux, CommonCrypto on macOS. Git is needed to acquire and update
 catalogs. The release installer needs POSIX `sh`, `curl`, `tar`, and either
 `shasum` or `sha256sum`. Fleet status needs an `ssh` client. Terran never edits
 `PATH`; `$HOME/.local/bin` must be on it for a bare `terran` command.
 
 ## Install
 
+### Windows x64 preview
+
+Use native PowerShell as your normal user for Windows apps. WSL runs the
+Linux version against a separate Linux home. Keep those installations,
+catalog checkouts, and receipts separate. No administrator access, WSL,
+Developer Mode, or SSH server is required for local Windows use.
+
+The published v0.5.1 release has **no Windows archive**. For releases that
+include `terran_<version>_windows_amd64.zip`, compare `Get-FileHash` (SHA-256)
+with the exact filename in that release's `SHA256SUMS` before extracting.
+Keep both executables together. For fleet access, put them in
+`$env:USERPROFILE\.local\bin` and configure OpenSSH separately.
+
+To build from a reviewed checkout, use PowerShell 7 in an x64 Visual Studio
+developer shell with the Windows SDK, LLVM Clang 16+, lld-link, and the
+[pinned Windows Blood toolchain](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md).
+Use LF checkouts (`git clone -c core.autocrlf=false ...`). From the repository root:
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-blood.ps1
+pwsh -NoProfile -File .\tests\windows.ps1
+```
+
+The test uses a disposable Windows profile. After it passes, stay in the
+repository root. If this is a new installation and you trust this checkout's
+catalog, enroll it in place and review the plan:
+
+```powershell
+.\bin\terran.exe enroll --repo $PWD.Path --name $env:COMPUTERNAME
+.\bin\terran.exe plan --json
+```
+
+For a preview ZIP with `bin`, `tests` and `catalog` folders, skip the build,
+run the same profile test from the extracted folder and pass `--repo "$PWD\catalog"`
+instead. Keep the catalog at that location. For an existing enrollment, skip
+`enroll` and run `plan` against the existing catalog.
+
+Enrollment writes private state only. Use `apply --expect` with the reviewed
+digest after approval. Check `status --local --json` and `doctor --json`.
+Close editors holding a destination open if Windows denies a rename, then
+plan again. Windows uses system CNG for SHA-256 and checks file owners and
+access control lists (ACLs) instead of Unix permission bits.
+
+Use a local NTFS directory under your user profile, without junctions or
+symlinks. `USERPROFILE` replaces `HOME`; absolute `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME`, and `CODEX_HOME` overrides still apply. Avoid shared or
+cloud-synced directories. Private files and directories must belong to your
+account and allow access only to you, SYSTEM, and local Administrators.
+New files inherit permissions from the destination directory. Terran rejects
+unsafe access rather than rewriting ACLs. It does not preserve custom ACLs
+as part of a backup. Restrict `claude-hook` files to `linux` and `darwin`:
+Windows has no Unix executable mode. The Linux project preflight remains Linux-only.
+
 ### Verified release installer
 
+These commands install the published macOS or Linux **v0.5.1** binaries.
 Download `install.sh` from the exact release, read it, then run the local file.
 Do not use a curl-pipe-only install.
 
@@ -705,20 +773,39 @@ compromised publisher account or compromised release assets.
 
 ### Source build
 
-From a reviewed checkout:
+Both `terran` and `terran-mcp` build from Blood alone. The published v0.5.1
+archives predate this rewrite. Blood is pre-alpha. Review the source and test
+in an isolated home before using a new build on enrolled machines.
+
+Use the [Blood 0.0.28 distribution](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+with Clang 16+ on Linux x86-64 or arm64, or Xcode Command Line Tools on
+macOS 15+ on Apple Silicon. Linux also needs OpenSSL's `libcrypto` and its
+development files (`libssl-dev` on Debian and Ubuntu). macOS provides
+CommonCrypto. Verify the archive checksum and put its extracted directory on
+`PATH`, keeping `std-store` next to `blood`. From a reviewed checkout:
 
 ```sh
-git clone https://github.com/sean35mm/terran "$HOME/src/terran"
-cd "$HOME/src/terran"   # check out the reviewed commit
-mkdir -p .local "$HOME/.local/bin"
-go test -count=1 ./...
-go build -trimpath -ldflags '-X main.version=0.5.1-dev' -o .local/ ./cmd/...
-install -m 0755 .local/terran .local/terran-mcp "$HOME/.local/bin/"
+sh scripts/build-blood.sh
+sh tests/native.sh
+python3 tests/fleet.py
+bin/terran help plan
 ```
 
-Source builds report a development version. `terran doctor` warns when the
-binary version does not match the catalog version; `0.5.1-dev` is recognized as
-compatible with catalog `0.5.1`.
+The script checks, lints and tests the workspace before compiling both binaries.
+For Intel Macs, run `sh scripts/build-blood.sh x86_64-apple-macos` on Apple
+Silicon. The integration checks use disposable homes and a simulated SSH client.
+To install the tested pair, run:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 0755 bin/terran bin/terran-mcp "$HOME/.local/bin/"
+```
+
+Source builds report `dev`, so `doctor` can warn about a catalog version
+mismatch. The CLI reads existing enrollment and receipt formats. `apply` checks
+the reviewed digest under the same lock as v0.5.1. It requires exclusive rename
+support and refuses to overwrite a competing writer. `plan` stops without a
+digest for unencodable collision paths or top-level collision files over 32 MiB.
 
 ## Collisions and drift
 
@@ -808,9 +895,9 @@ leaves in reverse order when their identity is still safe. No portable transacti
 spans every root, so a crash at the wrong instant can leave a case for `status`
 and `doctor` to report.
 
-From the first mutation until the receipt commits or rolls back, apply ignores
-SIGINT, SIGTERM, and SIGHUP, so an interrupt or SSH disconnect cannot stop it
-halfway. If a crash still lands after a skill copy was installed but before the
+During the transaction, `apply` ignores SIGINT, SIGTERM and SIGHUP on Unix
+and console Ctrl+C on Windows. Forced termination or power loss can still
+interrupt a write. If a crash lands after a skill copy was installed but before the
 receipt was written, the next plan shows that skill as `update` with `recover
 interrupted apply (content already matches catalog)` when its tree hash equals
 the catalog's; that apply only records the copy in the receipt. Any other
@@ -822,16 +909,19 @@ roots and managed destination directories; Terran never deletes them.
 
 Terran has no self-updater and never fetches a catalog. Update separately:
 
-1. The binary: install an exact, reviewed release or build a reviewed revision.
+1. The binaries: install both from the same reviewed release or revision.
+   Restart any MCP client using the old adapter. When moving from v0.5.1 to
+   Blood on the same machine, keep the enrollment, receipt, holds and backups
+   in place. Run `status --local --json` and `plan --json` before any apply.
 2. The catalogs: review changes (`terran.json`, every changed `SKILL.md`,
    instruction and config sources, provenance, licenses) before checking out.
 
 A checkout changes nothing on the machine: skills, instructions, configs, files,
 and settings keys all change only through `terran apply`. After either update: `terran version`,
 `terran plan --json`, show the user, `terran apply --expect <digest>`,
-`terran status --local`, `terran doctor`. Across a fleet, update every binary to
-0.4 or newer first (`terran status` shows each `TERRAN` version), then the
-catalogs. See `terran-update`.
+`terran status --local`, `terran doctor`. Before adding `windows` to a shared
+catalog or fleet inventory, upgrade every reader to a Windows-aware build.
+Older binaries reject that platform even on macOS and Linux.
 
 ## Decommission
 
@@ -852,10 +942,12 @@ start by deleting the receipt or backups.
 
 Enrollment is stored at `${XDG_CONFIG_HOME:-$HOME/.config}/terran/config.json`.
 The lock, receipt, and backups are under
-`${XDG_STATE_HOME:-$HOME/.local/state}/terran/`. Private directories are mode
-0700; config, receipt, lock, and backups are mode 0600.
+`${XDG_STATE_HOME:-$HOME/.local/state}/terran/`. On Unix, private directories are mode
+0700; config, receipt, lock, and backup files are mode 0600. On Windows the
+defaults are `%USERPROFILE%\.config\terran` and `%USERPROFILE%\.local\state\terran`.
+See [Windows permissions](#windows-x64-preview) before moving either directory.
 
-Terran accepts only real, effective-user-owned, non-group/world-writable catalog,
+On Unix, Terran accepts only real, effective-user-owned, non-group/world-writable catalog,
 source, target-parent, and state directories, and regular, non-symlink,
 single-link, effective-user-owned, safe-mode files.
 
@@ -866,30 +958,29 @@ and `doctor` print private absolute paths; redact them before sharing output.
 
 Terran invokes Git for catalog state and local project checks, and SSH for fleet
 status (`BatchMode`, a validated alias, running only `.local/bin/terran status`
-on the remote). Fleet summaries return only names, counts, versions, and
+or `.local/bin/terran.exe status` on a Windows peer). Fleet summaries return only names, counts, versions, and
 commits. `terran status NAME` returns that machine's item-level status, which
 includes its paths. Neither returns file contents. See [SECURITY.md](SECURITY.md).
 
 ## Development and release
 
-Run:
+Run the [source build and integration checks](#source-build), then:
 
 ```sh
-gofmt -w cmd internal
-go test -count=1 ./...
-go test -count=1 -race ./...
-go vet ./...
 sh -n install.sh
 sh tests/install_leaf.sh
-for os in darwin linux; do
-  for arch in amd64 arm64; do
-    CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -o "tmp/$os-$arch/" ./cmd/...
-  done
-done
+python3 scripts/validate-docs.py docs
 ```
 
-Tests use temporary `HOME` and XDG roots only. Release work must also validate
-JSON, public-file hygiene, instruction and config guidance, all four builds,
+CI reads the compiler pin from [workspace.blood](blood/workspace.blood).
+For each Blood upgrade, review the intervening `UPGRADE.md` and `api-diff.txt`
+files, update the pin and [archive checksums](.github/workflows/ci.yml) together,
+and run both binaries on all five targets. Also verify the pinned Windows
+installer script. The release workflow packages the
+same binaries that passed those checks.
+
+Tests use temporary profile and XDG roots only. Release work must also validate
+JSON, public-file hygiene, instruction and config guidance, all five builds,
 checksums, and the changelog. Releases are automatic: a push to `main` whose
 `terran.json` version `X.Y.Z` has no release yet and whose `CHANGELOG.md` has a
 dated `## X.Y.Z - YYYY-MM-DD` heading publishes `vX.Y.Z` from that commit. Keep

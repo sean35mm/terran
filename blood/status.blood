@@ -1,0 +1,19 @@
+namespace terran
+
+pub fn status_for(action: str) -> str {
+    match action {
+        "noop" => "ok",
+        "create" => "missing",
+        "adopt" | "replace" | "record" | "update" => "pending",
+        "remove" | "restore" | "release" => "orphaned",
+        "blocked_collision" => "collision",
+        "blocked_drift" => "drift",
+        "held" | "excluded" => action.clone(),
+        _ => "",
+    }
+}
+
+test "unowned collisions and owned drift have distinct statuses" {
+    assert status_for("blocked_collision") == "collision"
+    assert status_for("blocked_drift") == "drift"
+}
