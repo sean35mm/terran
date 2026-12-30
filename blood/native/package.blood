@@ -5,7 +5,8 @@ Package {
     ffi: Ffi {
         symbols: ["SHA256", "CC_SHA256", "renameat2", "renameatx_np", "signal",
             "BCryptOpenAlgorithmProvider", "BCryptHash", "BCryptCloseAlgorithmProvider",
-            "MoveFileExW", "SetConsoleCtrlHandler", "ReOpenFile", "CloseHandle", "GetLastError",
+            "MoveFileExW", "SetConsoleCtrlHandler", "CloseHandle", "GetLastError",
+            "GetFinalPathNameByHandleW", "CreateFileW", "GetFileInformationByHandleEx",
             "GetKernelObjectSecurity", "OpenProcessToken", "GetTokenInformation", "EqualSid", "IsWellKnownSid"]
         linux: Link { libs: ["crypto"] }
         windows: Link { libs: ["advapi32", "bcrypt"] }

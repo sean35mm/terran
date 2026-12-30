@@ -1,11 +1,12 @@
 namespace native
 
 // Windows synthesizes Unix mode bits. Inspect the owner and DACL of the
-// pinned object instead. ReOpenFile adds READ_CONTROL to directory handles
-// without looking up a potentially different object by name.
+// pinned object instead.
 pub shareable extern service Security {
     fn last_error() -> u32 = "GetLastError";
-    fn reopen(handle: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile";
+    fn path(handle: u64, @ptr mut path: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn open(@ptr path: [u16], access: u32, share: u32, attrs: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn info(handle: u64, kind: u32, @ptr mut data: [u8], len: u32) -> i32 = "GetFileInformationByHandleEx";
     fn close(handle: u64) -> i32 = "CloseHandle";
     fn token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
     fn user(token: u64, kind: u32, @ptr mut data: [u8], len: u32, mut used: u32) -> i32 = "GetTokenInformation";
@@ -51,9 +52,22 @@ priv fn check_handle(handle: u64, private: bool) needs { Security } fails { Inva
     if Security.user(token, 1, mut identity.slice_mut(0, 128), 128, mut size) == 0 { fail Invalid { message: "cannot identify Windows user" } }
     let data = std.bytes.Bytes.zeroed(1024)
     if Security.descriptor(handle, 5, mut data.slice_mut(0, 1024), 1024, mut size) == 0 {
-        let read = Security.reopen(handle, 0x20000, 7, 0x02200000)
-        if read == std.u64.MAX { fail Invalid { message: "cannot reopen for READ_CONTROL (Windows error ${Security.last_error()})" } }
+        // Blood directory handles lack READ_CONTROL. Open the final path
+        // without following a reparse point, then compare both FILE_ID_INFO
+        // records (volume and 128-bit file ID) before trusting the second handle.
+        let path = Vec.filled<u16>(32768, 0u16)
+        let len = Security.path(handle, mut path.slice_mut(0, 32768), 32768, 0)
+        if len == 0 || len >= 32768 { fail Invalid { message: "cannot resolve Windows handle path" } }
+        let read = Security.open(path.view_of(), 0x20080, 7, 0, 3, 0x02200000, 0)
+        if read == std.u64.MAX { fail Invalid { message: "cannot open for READ_CONTROL (Windows error ${Security.last_error()})" } }
         defer { let _ = Security.close(read) }
+        let pinned = std.bytes.Bytes.zeroed(24)
+        let opened = std.bytes.Bytes.zeroed(24)
+        if Security.info(handle, 18, mut pinned.slice_mut(0, 24), 24) == 0
+            || Security.info(read, 18, mut opened.slice_mut(0, 24), 24) == 0
+            || !std.bytes.eq(pinned.view_of(), opened.view_of()) {
+            fail Invalid { message: "cannot verify Windows file identity" }
+        }
         data = std.bytes.Bytes.zeroed(66048)
         if Security.descriptor(read, 5, mut data.slice_mut(0, 66048), 66048, mut size) == 0 {
             fail Invalid { message: "cannot read security descriptor (Windows error ${Security.last_error()})" }
